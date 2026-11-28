@@ -115,6 +115,7 @@ func TestAutomaticDisableKeywordsStillMatchRealMessages(t *testing.T) {
 		"令牌因分组倍率上调已停用",
 		"Invalid token",
 		"无权访问",
+		"Not enough quota to pre-consume for this request: ＄0.000388 remaining, ＄0.024480 required",
 	}
 	for _, msg := range mustMatch {
 		t.Run(msg, func(t *testing.T) {

@@ -447,7 +447,14 @@ func IsUpstreamSubscriptionInvalidError(err *types.NewAPIError) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "does not have a valid codingplan subscription") ||
 		strings.Contains(msg, "does not have a valid subscription") ||
-		strings.Contains(msg, "your subscription has expired")
+		strings.Contains(msg, "your subscription has expired") ||
+		// 2026-11-29 生产实测（渠道 #440，HTTP 402）："Your organization has no
+		// active subscription. Choose a plan to send requests, or contact
+		// support." 402 不在自动禁用状态码表里、措辞也不与上面任何一条构成子串，
+		// 渠道 3h 内 11 次 402 在熔断与回池之间打转，最后靠人工禁用。带主语
+		// "has no active subscription" 才认，裸 "no active subscription" 可能是
+		// 文档或提示片段。
+		strings.Contains(msg, "has no active subscription")
 }
 
 // isUpstreamSubscriptionInvalidCode 识别上游报文里结构化的订阅失效错误码。

@@ -285,6 +285,12 @@ func TestIsUpstreamSubscriptionInvalidError(t *testing.T) {
 	snakeCode.RelayError = types.OpenAIError{Code: "invalid_subscription", Message: "subscription unavailable"}
 	assert.True(t, IsUpstreamSubscriptionInvalidError(snakeCode))
 
+	// 2026-11-29 生产原文（渠道 #440，HTTP 402）：组织无有效订阅，须人工续订。
+	noSub := newTextError("Your organization has no active subscription. Choose a plan to send requests, or contact support.", http.StatusPaymentRequired)
+	assert.True(t, IsUpstreamSubscriptionInvalidError(noSub))
+	assert.True(t, IsUpstreamPermissionError(noSub))
+	assert.False(t, IsUpstreamSubscriptionInvalidError(newTextError("plans without an active subscription are listed in the docs", http.StatusBadRequest)))
+
 	// 反向守卫：nil、普通 400、参数错误、无主语措辞、非订阅的权限错误。
 	assert.False(t, IsUpstreamSubscriptionInvalidError(nil))
 	assert.False(t, IsUpstreamSubscriptionInvalidError(newTextError("Invalid parameter: 'temperature' must be between 0 and 2", http.StatusBadRequest)))
