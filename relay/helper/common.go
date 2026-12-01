@@ -396,15 +396,7 @@ func FrameCarriesVisibleContent(data string) bool {
 		if strings.Contains(trimmed, `"tool_calls"`) || strings.Contains(trimmed, `"function_call"`) {
 			return true
 		}
-		return hasNonEmptyField(trimmed, "content") ||
-			hasNonEmptyField(trimmed, "reasoning_content") ||
-			hasNonEmptyField(trimmed, "reasoning") ||
-			hasNonEmptyField(trimmed, "thinking") ||
-			hasNonEmptyField(trimmed, "text") ||
-			hasNonEmptyField(trimmed, "finish_reason") ||
-			hasNonEmptyField(trimmed, "refusal") ||
-			hasNonEmptyField(trimmed, "audio") ||
-			hasNonEmptyField(trimmed, "annotations")
+		return frameHasVisiblePayload(trimmed, chatDeltaPayloadFields...)
 	}
 
 	// Gemini: content lives under candidates[].content.parts[].text.
@@ -493,6 +485,15 @@ func deliverFrameWithin(streamDone <-chan struct{}, stop <-chan bool, clientDone
 	}
 }
 
+// chatDeltaPayloadFields 是 OpenAI chat.completions delta 里承载内容的字段。
+// 白名单必须是「真实承载内容的字段」而非「碰巧认识的字段」：漏掉任何一个都会把
+// 真实内容帧判成空帧/结构帧，触发误换渠道甚至误熔断。新增官方 delta 字段时必须
+// 同步补录到这里——可见性判定与扣留判定共用它，补一处即两处生效。
+var chatDeltaPayloadFields = []string{
+	"content", "reasoning_content", "reasoning", "thinking",
+	"text", "finish_reason", "refusal", "audio", "annotations",
+}
+
 // visiblePayloadFields 是 typed event 里「承载正文」的字段清单。可见性判定与
 // 扣留判定共用它：一旦两处各写一份，就必然漂移出「既被判为可扣留、又被判为
 // 可见」的帧（Claude 的 message_delta 正是这样漏过一版的）。
@@ -568,15 +569,7 @@ func FrameIsHoldablePrefix(data string) bool {
 		if strings.Contains(trimmed, `"tool_calls"`) || strings.Contains(trimmed, `"function_call"`) {
 			return false
 		}
-		return !hasNonEmptyField(trimmed, "content") &&
-			!hasNonEmptyField(trimmed, "reasoning_content") &&
-			!hasNonEmptyField(trimmed, "reasoning") &&
-			!hasNonEmptyField(trimmed, "thinking") &&
-			!hasNonEmptyField(trimmed, "text") &&
-			!hasNonEmptyField(trimmed, "finish_reason") &&
-			!hasNonEmptyField(trimmed, "refusal") &&
-			!hasNonEmptyField(trimmed, "audio") &&
-			!hasNonEmptyField(trimmed, "annotations")
+		return !frameHasVisiblePayload(trimmed, chatDeltaPayloadFields...)
 	}
 
 	// usage-only 记账帧。
