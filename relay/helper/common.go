@@ -423,6 +423,20 @@ func FrameCarriesVisibleContent(data string) bool {
 			strings.Contains(trimmed, `"input_json_delta"`) {
 			return true
 		}
+		// 生命周期事件按语义判定，不能套用通用载荷清单：Responses 的
+		// response.created / response.in_progress 会回显请求配置
+		// （`"text":{"format":…}`、`"reasoning":{"effort":…}`），这些字段非空
+		// 却完全不是答案；套用清单会把「刚开流」判成「已交付内容」，反而让
+		// 换渠道重试失去窗口。
+		switch name := typedLifecycleEvent(trimmed); name {
+		case "":
+			// 非生命周期事件，继续走通用载荷判定。
+		case "message_start":
+			// 只有 assistant 预填真的带内容（content 非空数组）。
+			return hasNonEmptyField(trimmed, "content")
+		default:
+			return false
+		}
 		// Claude 的 message_delta 是收尾事件（stop_reason / usage）。它被判为
 		// 「可扣留」就说明它不带正文载荷，这里必须给出同一个答案：否则
 		// 「可扣留 ⇒ 不可见」这条不变量被打破，被扣留的收尾帧会被算成已交付
@@ -486,6 +500,27 @@ var visiblePayloadFields = []string{
 	"text", "delta", "content",
 	"reasoning_content", "reasoning", "thinking",
 	"refusal", "stop_reason", "finish_reason",
+}
+
+// lifecycleEventNames 是「只承载协议状态、不承载答案」的 typed 事件白名单。
+// 可见性判定与扣留判定共用它，两边的语义才不会漂移。
+var lifecycleEventNames = []string{
+	"message_start", "message_stop", "content_block_stop", "ping",
+	"response.created", "response.in_progress",
+}
+
+// typedLifecycleEvent 判断帧是否命中生命周期事件白名单，命中时返回事件名。
+//
+// 名字先做「带引号子串」预筛，只有帧里确实出现了某个事件名才去解析顶层 type：
+// 图片/音频的数 MB base64 分片不该为此整帧 JSON 解析。子串命中但顶层 type 不是
+// 它（例如正文里刚好写到 "ping"）时继续试下一个候选，最终按普通帧处理。
+func typedLifecycleEvent(data string) string {
+	for _, name := range lifecycleEventNames {
+		if strings.Contains(data, `"`+name+`"`) && typedFrameName(data) == name {
+			return name
+		}
+	}
+	return ""
 }
 
 // frameHasVisiblePayload 报告帧里是否出现任一非空的正文载荷字段。
@@ -569,14 +604,20 @@ func FrameIsHoldablePrefix(data string) bool {
 			strings.Contains(trimmed, `"input_json_delta"`) || strings.Contains(trimmed, `"inlineData"`) {
 			return false
 		}
+		switch name := typedLifecycleEvent(trimmed); name {
+		case "":
+			// 非生命周期事件，继续走通用载荷判定。
+		case "message_start":
+			// assistant 预填时 message_start 直接带 content：那是答案，不能扣留。
+			return !hasNonEmptyField(trimmed, "content")
+		default:
+			// 其余生命周期事件（message_stop / content_block_stop / ping /
+			// response.created / response.in_progress）只承载协议状态。
+			// 它们的 text/reasoning 字段是配置回显（如 Responses 的
+			// text.format、reasoning.effort），不是答案，出现也不影响扣留。
+			return true
+		}
 		switch typedFrameName(trimmed) {
-		case "message_start", "message_stop", "content_block_stop", "ping",
-			"response.created", "response.in_progress":
-			// 生命周期事件默认无载荷，但协议允许它们在 data 里内联内容
-			// （如 assistant 预填时 message_start 直接带 content）。带上任何
-			// 正文载荷就属于答案，不能扣留——与 FrameCarriesVisibleContent
-			// 用同一份字段清单判定，保证两者永远互斥。
-			return !frameHasVisiblePayload(trimmed, visiblePayloadFields...)
 		case "message_delta":
 			// 收尾帧正常只带 stop_reason/usage；带正文载荷的不扣留。
 			return !frameHasVisiblePayload(trimmed, "text", "thinking", "content")

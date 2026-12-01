@@ -1658,3 +1658,67 @@ func TestDeliverFrameWithinAborts(t *testing.T) {
 		assert.Equal(t, "frame", <-out)
 	})
 }
+
+// 生命周期事件的语义判定：Responses 的 response.created / response.in_progress
+// 会回显请求配置（text.format、reasoning.effort），这些字段非空但不是答案。
+// 若按通用字段清单判定，它们会被当成「可见内容」——既让扣留失效（提前提交 200），
+// 又让零交付断流误判「已交付」。Claude 的 message_start 则相反：assistant 预填
+// 时 content 非空，那是答案本身，不能扣留。
+func TestFrameClassification_LifecycleEvents(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		frame     string
+		wantHold  bool
+		wantVisib bool
+	}{
+		{
+			name:     "responses response.created 只回显配置",
+			frame:    `{"type":"response.created","response":{"id":"r1","status":"in_progress","output":[],"text":{"format":{"type":"text"}},"reasoning":{"effort":"medium","summary":null}}}`,
+			wantHold: true,
+		},
+		{
+			name:     "responses response.in_progress 只回显配置",
+			frame:    `{"type":"response.in_progress","response":{"id":"r1","output":[],"text":{"format":{"type":"text"}},"reasoning":{"effort":"medium"}}}`,
+			wantHold: true,
+		},
+		{
+			name:     "claude message_start 空 content",
+			frame:    `{"type":"message_start","message":{"id":"m1","role":"assistant","content":[]}}`,
+			wantHold: true,
+		},
+		{
+			name:      "claude message_start 预填 content",
+			frame:     `{"type":"message_start","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"prefill"}]}}`,
+			wantHold:  false,
+			wantVisib: true,
+		},
+		{
+			name:     "claude message_stop",
+			frame:    `{"type":"message_stop"}`,
+			wantHold: true,
+		},
+		{
+			name:     "claude content_block_stop",
+			frame:    `{"type":"content_block_stop","index":0}`,
+			wantHold: true,
+		},
+		{
+			name:      "claude content_block_delta 是正文",
+			frame:     `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+			wantVisib: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.wantHold, FrameIsHoldablePrefix(tc.frame), "holdable")
+			assert.Equal(t, tc.wantVisib, FrameCarriesVisibleContent(tc.frame), "visible")
+			if tc.wantHold {
+				assert.False(t, FrameCarriesVisibleContent(tc.frame), "可扣留的帧不得被判为可见")
+			}
+		})
+	}
+}
