@@ -18,6 +18,7 @@ import (
 	"github.com/dengyie/apihub/constant"
 	"github.com/dengyie/apihub/loadbalancer"
 	relaycommon "github.com/dengyie/apihub/relay/common"
+	relayconstant "github.com/dengyie/apihub/relay/constant"
 	"github.com/dengyie/apihub/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -1134,4 +1135,141 @@ func TestStreamScannerHandler_CountsVisibleContentOnly(t *testing.T) {
 	assert.Equal(t, 2, info.ReceivedResponseCount)
 	assert.Equal(t, len(roleFrame)+len(contentFrame), info.ReceivedContentBytes)
 	assert.Equal(t, len(contentFrame), info.ReceivedVisibleContentBytes)
+}
+
+// ---------- 结构帧前缀扣留：把 HTTP 200 的提交推迟到首个可见内容 ----------
+
+// 生产 2026-12-01 复现：上游先发 role-only delta，再发错误信封（503 软错误），
+// 然后 [DONE]。旧行为在收到错误帧时先把前一轮 role 帧写进 ResponseWriter，
+// HTTP 200 就此提交；controller 随后的换渠道重试撞上已经放弃的客户端
+// （ZCode 在收到 200 后 2ms 报 Model request failed，网关日志「客户端已断开，停止重试」）。
+// 修复后结构前缀与错误帧都不下发，扫描器以 StreamBrokenError 收尾，
+// controller 可以在同一条尚未提交的连接上透明换渠道。
+func TestStreamScannerHandler_HoldsStructuralPrefix_ErrorFrameNotCommitted(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	errFrame := `{"error":{"message":"Mistral Vibe (Auto): Too many live Vibe ACP sessions (503: you can retry your request)"}}`
+	body := "data: " + roleFrame + "\n" + "data: " + errFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	var brokenErr *loadbalancer.StreamBrokenError
+	require.ErrorAs(t, err, &brokenErr)
+	assert.Equal(t, "upstream_error_frame", brokenErr.Reason)
+	assert.Empty(t, got, "结构前缀与错误帧都不得下发给客户端")
+	assert.False(t, c.Writer.Written(), "客户端不得收到任何已提交的响应")
+	assert.Equal(t, 2, info.ReceivedResponseCount)
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+}
+
+// 只发 role 就 [DONE]：上游合法地回了一条没有正文的流，按既有语义收尾——
+// 正常结束后把扣留的 role 帧放行，交给 handler 完成收尾，不判空流换渠道。
+func TestStreamScannerHandler_HoldsStructuralPrefix_RoleOnlyFlushedOnCleanEnd(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	body := "data: " + roleFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{roleFrame}, got)
+}
+
+// Claude/Responses 协议要求显式终止帧。若上游只发到 message_start 就断流，
+// 扣留的前缀必须整体丢弃：客户端未收到任何字节，连接尚未提交，换渠道重试透明。
+func TestStreamScannerHandler_HoldsStructuralPrefix_TruncatedDoesNotCommit(t *testing.T) {
+	t.Parallel()
+
+	startFrame := `{"type":"message_start","message":{"id":"m1","role":"assistant","content":[]}}`
+	body := "data: " + startFrame + "\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	var brokenErr *loadbalancer.StreamBrokenError
+	require.ErrorAs(t, err, &brokenErr)
+	assert.Empty(t, got)
+	assert.False(t, c.Writer.Written(), "截断流不得提交 HTTP 200，否则换渠道重试对客户端不可见")
+}
+
+// 首个可见内容到达时，扣留的结构帧按原顺序（role → usage → content）一并放行，
+// 协议状态完整且不丢帧。
+func TestStreamScannerHandler_HoldsStructuralPrefix_FlushesOnFirstContent(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	usageFrame := `{"id":"c1","usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}}`
+	contentFrame := `{"id":"c1","choices":[{"index":0,"delta":{"content":"hello"}}]}`
+	body := "data: " + roleFrame + "\n" + "data: " + usageFrame + "\n" +
+		"data: " + contentFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{roleFrame, usageFrame, contentFrame}, got)
+	assert.Equal(t, len(contentFrame), info.ReceivedVisibleContentBytes)
+}
+
+// 图片/音频中继把上游错误事件当作内联载荷交付（正常 EOF 收尾即成功路径），
+// 扣留会改变既有语义：这些模式必须保持「错误帧原样下发」。
+func TestStreamScannerHandler_MediaRelayDoesNotHoldErrorFrame(t *testing.T) {
+	t.Parallel()
+
+	errFrame := `{"error":{"message":"quota exceeded for this image model"}}`
+	body := "data: " + errFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+	info.RelayMode = relayconstant.RelayModeImagesGenerations
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{errFrame}, got, "媒体中继的内联错误帧必须原样下发")
 }

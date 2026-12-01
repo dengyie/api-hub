@@ -17,6 +17,7 @@ import (
 	"github.com/dengyie/apihub/loadbalancer"
 	"github.com/dengyie/apihub/logger"
 	relaycommon "github.com/dengyie/apihub/relay/common"
+	relayconstant "github.com/dengyie/apihub/relay/constant"
 	"github.com/dengyie/apihub/relaykit/types"
 	"github.com/dengyie/apihub/service"
 	"github.com/dengyie/apihub/setting/operation_setting"
@@ -35,6 +36,11 @@ const (
 	// but connected client (full TCP buffer, no server WriteTimeout) could hang
 	// the handler forever.
 	streamWriteTimeout = 30 * time.Second
+	// maxHeldPrefixFrames / maxHeldPrefixBytes 是「结构帧前缀扣留」的硬上限。
+	// 前缀只可能是 role/usage/错误这类小帧；真出现上千帧仍无可见内容，说明
+	// 上游在用结构帧刷屏，继续扣留只会堆内存，此时按序放行回退旧行为。
+	maxHeldPrefixFrames = 256
+	maxHeldPrefixBytes  = 1 << 20
 )
 
 func getScannerBufferSize() int {
@@ -145,6 +151,27 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	var lbTTFTSlow atomic.Bool
 	var lbFirstByteOnce sync.Once
 
+	// 结构帧前缀扣留（提交顺序修复）。
+	//
+	// 上游经常先发 role-only delta / usage / 错误帧，再结束或才出正文。这些帧一旦
+	// 经 handler 写进 gin ResponseWriter，HTTP 200 与 SSE 头就被提交，客户端从此
+	// 只能看到「一段没有内容的流」；controller 此时再换渠道重试，新的渠道输出
+	// 只能缝到一条客户端已经放弃的连接上（生产 2026-12-01：ZCode 在收到 200 后
+	// 2ms 报 Model request failed，网关随后的 480->471 重试撞上客户端已断开）。
+	//
+	// 因此首个可见内容帧到达前，只扣留「明确无载荷」的结构帧：不写下游，也就
+	// 不提交响应。首个可见内容帧到达时按原顺序一并下发（协议状态完整）；整条流
+	// 没有可见内容时，干净收尾（无错误帧/无传输异常）仍按原序放行，保持既有
+	// 「上游合法空回复」语义，只有异常收尾才整体丢弃并触发透明换渠道。
+	// 是否「明确无载荷」由 FrameIsHoldablePrefix 判定，未知形态一律不扣留。
+	var (
+		heldPrefix      []string
+		heldPrefixBytes int
+		heldErrFrame    string
+		holdingPrefix   = shouldHoldStructuralPrefix(info)
+		deliveredFrames int
+	)
+
 	// 首字超时检测：截止前未收到首字则中断上游连接。截止时刻与响应头闸门同源
 	// （见 FirstTokenDeadline），已花在等响应头上的时间自然计入。
 	var ttftTimer *time.Timer
@@ -192,9 +219,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			return
 		}
 		failed := info.StreamStatus.IsUpstreamStreamFault()
-		// 零块流视同失败：上游正常结束却一个内容块都没发，渠道确实没干活。
-		// 判据与下面的 EmptyStreamError 一致，只看块数不看字节数。
-		if !failed && info.StreamStatus.IsNormalEnd() && info.ReceivedResponseCount == 0 {
+		// 零交付流视同失败：上游正常结束却没有一帧真正下发到客户端，渠道确实
+		// 没干活。判据用「已下发帧数」而不是「已收到帧数」——结构帧前缀被扣留
+		// 时上游确实发过帧，但客户端一个字节都没拿到，不能据此把渠道记成成功。
+		if !failed && info.StreamStatus.IsNormalEnd() && deliveredFrames == 0 {
 			failed = true
 		}
 		lbHandle.End(lbTTFTSlow.Load(), failed)
@@ -334,6 +362,20 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	dataChan := make(chan string, 10)
 
+	// deliver 把一帧交给下游写入协程；false 表示流已被停止或客户端已断开，
+	// 调用方必须立即退出扫描循环。
+	deliver := func(frame string) bool {
+		select {
+		case dataChan <- frame:
+			deliveredFrames++
+			return true
+		case <-ctx.Done():
+			return false
+		case <-stopChan:
+			return false
+		}
+	}
+
 	wg.Add(1)
 	gopool.Go(func() {
 		defer func() {
@@ -365,11 +407,22 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	wg.Add(1)
 	common.RelayCtxGo(ctx, func() {
 		defer func() {
-			close(dataChan)
 			if r := recover(); r != nil {
 				logger.LogError(c, fmt.Sprintf("scanner goroutine panic: %v", r))
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPanic, fmt.Errorf("scanner panic: %v", r))
+			} else if holdingPrefix && deliveredFrames == 0 && shouldFlushHeldPrefix(ctx, info, heldErrFrame, heldPrefix) {
+				// 干净收尾：按原序放行扣留的结构帧，保持「上游合法空回复」的既有
+				// 语义（handler 需要看到 message_stop / response.completed 才能完成
+				// 记账）。异常收尾则整体丢弃，让下游判定在未提交的连接上换渠道。
+				holdingPrefix = false
+				for _, frame := range heldPrefix {
+					if !deliver(frame) {
+						break
+					}
+				}
+				heldPrefix, heldPrefixBytes = nil, 0
 			}
+			close(dataChan)
 			stop()
 			logger.LogDebug(c, "scanner goroutine exited")
 			wg.Done()
@@ -430,11 +483,42 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				// 在第 300 秒硬切，客户端看到的就是一条被掐断的回答。
 				ticker.Reset(streamingTimeout)
 
-				select {
-				case dataChan <- data:
-				case <-ctx.Done():
-					return
-				case <-stopChan:
+				// 提交顺序：首个可见内容帧到达前只扣留明确无载荷的结构帧，
+				// 不写下游、不提交 HTTP 200（判定与理由见函数顶部注释）。
+				if holdingPrefix && FrameIsHoldablePrefix(data) {
+					if heldErrFrame == "" && frameIsUpstreamError(data) {
+						heldErrFrame = common.LocalLogPreview(data)
+					}
+					heldPrefix = append(heldPrefix, data)
+					heldPrefixBytes += len(data)
+					if len(heldPrefix) < maxHeldPrefixFrames && heldPrefixBytes < maxHeldPrefixBytes {
+						continue
+					}
+					// 兜底：结构帧刷屏仍无可见内容，按序放行回退旧行为，
+					// 不能为了一次可能的换渠道而把内存和延迟无上界地拖住。
+					logger.LogWarn(c, fmt.Sprintf("结构帧前缀超过上限（frames=%d, bytes=%d）仍无可见内容，放行并提交响应",
+						len(heldPrefix), heldPrefixBytes))
+					holdingPrefix = false
+					for _, frame := range heldPrefix {
+						if !deliver(frame) {
+							return
+						}
+					}
+					heldPrefix, heldPrefixBytes = nil, 0
+					continue
+				}
+				if holdingPrefix {
+					// 当前帧可交付（可见内容或未知形态）：先按序放行扣留的
+					// 前缀，再交付当前帧，协议状态机看到的事件顺序不变。
+					holdingPrefix = false
+					for _, frame := range heldPrefix {
+						if !deliver(frame) {
+							return
+						}
+					}
+					heldPrefix, heldPrefixBytes = nil, 0
+				}
+				if !deliver(data) {
 					return
 				}
 			} else {
@@ -518,9 +602,20 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	// 是 60 字节的合法内容，而 `{"candidates":[{"content":{"role":"model","parts":[{}]}}],"usageMetadata":{}}`
 	// 是 66 字节的零内容帧。任何固定阈值都会把阈值之下的合法短回复判成空流，
 	// 让客户端拿到 502 并烧光整轮换渠道重试预算。
-	if info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() && info.ReceivedResponseCount == 0 {
-		logger.LogError(c, fmt.Sprintf("空流：渠道 #%d 正常结束但零有效内容（块=%d, 字节=%d），触发换渠道重试",
-			channelID, info.ReceivedResponseCount, info.ReceivedContentBytes))
+	if info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() && deliveredFrames == 0 {
+		// 上游在出正文前就明确报错（错误帧被扣留、未下发给客户端）：按渠道
+		// 传输故障归因，保留上游报错原文，熔断与排障都按真实原因走。
+		if heldErrFrame != "" {
+			logger.LogError(c, fmt.Sprintf("空流：渠道 #%d 首个可见内容前收到上游错误帧（%s），未下发任何内容，触发换渠道重试",
+				channelID, heldErrFrame))
+			return &loadbalancer.StreamBrokenError{
+				ChannelID: channelID,
+				Reason:    "upstream_error_frame",
+				Err:       errors.New(heldErrFrame),
+			}
+		}
+		logger.LogError(c, fmt.Sprintf("空流：渠道 #%d 正常结束但零有效内容（收到块=%d, 下发块=%d, 字节=%d），触发换渠道重试",
+			channelID, info.ReceivedResponseCount, deliveredFrames, info.ReceivedContentBytes))
 		return &loadbalancer.EmptyStreamError{ChannelID: channelID}
 	}
 
@@ -545,7 +640,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		} else if endReason, endErr := info.StreamStatus.EndState(); endReason == relaycommon.StreamEndReasonHandlerStop && endErr != nil {
 			// handler 主动停止且携带错误
 			streamBroken = true
-		} else if info.ReceivedResponseCount == 0 && info.StreamStatus.HasErrors() {
+		} else if deliveredFrames == 0 && info.StreamStatus.HasErrors() {
 			// 首块未交付即发生错误
 			streamBroken = true
 		}
@@ -554,11 +649,86 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	if streamBroken {
 		endReason := info.StreamStatus.Summary()
 		_, endErr := info.StreamStatus.EndState()
-		logger.LogError(c, fmt.Sprintf("流中断：渠道 #%d 传输异常中断（%s, 已收块=%d, 字节=%d），触发换渠道重试并熔断",
-			channelID, endReason, info.ReceivedResponseCount, info.ReceivedContentBytes))
+		if heldErrFrame != "" && deliveredFrames == 0 {
+			// 上游在出正文前明确报错：错误帧被扣留、客户端一个字节都没收到。
+			// 按渠道传输故障归因并保留上游原文，熔断与排障都走真实原因。
+			logger.LogError(c, fmt.Sprintf("断流：渠道 #%d 首个可见内容前收到上游错误帧（%s），未下发任何内容，触发换渠道重试",
+				channelID, heldErrFrame))
+			return &loadbalancer.StreamBrokenError{ChannelID: channelID, Reason: "upstream_error_frame", Err: errors.New(heldErrFrame)}
+		}
+		logger.LogError(c, fmt.Sprintf("流中断：渠道 #%d 传输异常中断（%s, 收到块=%d, 下发块=%d, 字节=%d），触发换渠道重试并熔断",
+			channelID, endReason, info.ReceivedResponseCount, deliveredFrames, info.ReceivedContentBytes))
 		return &loadbalancer.StreamBrokenError{ChannelID: channelID, Reason: endReason, Err: endErr}
 	}
 	return nil
+}
+
+// shouldFlushHeldPrefix 判断扫描器收尾时是否把扣留的结构帧前缀按原序放行。
+//
+// 放行只发生在「传输层干净收尾且没有失败证据」时：上游合法地回了一条没有正文
+// 的流（role-only + [DONE]、只有 message_stop / response.completed 的收尾帧），
+// 这些帧必须交给 handler 完成记账与终止语义，不能当成空流换渠道。
+// 只要出现错误帧、扫描错误、客户端断开或截断，前缀就整体丢弃——客户端一个
+// 字节都没收到，这条连接尚未提交，controller 可以在同一连接上透明换渠道。
+func shouldFlushHeldPrefix(ctx context.Context, info *relaycommon.RelayInfo, heldErrFrame string, heldPrefix []string) bool {
+	if len(heldPrefix) == 0 || heldErrFrame != "" {
+		return false
+	}
+	if info == nil || info.StreamStatus == nil || ctx.Err() != nil {
+		return false
+	}
+	if info.StreamStatus.IsClientAbort() || info.StreamStatus.HasErrors() {
+		return false
+	}
+	switch info.StreamStatus.EndReasonValue() {
+	case relaycommon.StreamEndReasonDone:
+		// [DONE] 本身不进扣留清单，但它的到达说明上游已正常终止整条流。
+		return true
+	case relaycommon.StreamEndReasonEOF:
+		// 没有终止帧的 EOF：协议不要求显式终止，或者扣留的前缀里已经有终止事件
+		// （Claude 的 message_stop、Responses 的 response.completed 等）。
+		return !info.StreamStatus.ExpectsTerminal() || heldPrefixHasTerminalEvent(heldPrefix)
+	}
+	return false
+}
+
+// heldPrefixHasTerminalEvent 检查扣留前缀里是否已经出现协议终止事件。
+// 终止事件可能在 handler 收到前就被扣留，此时不能只看 StreamStatus 的完成标记。
+func heldPrefixHasTerminalEvent(heldPrefix []string) bool {
+	for _, frame := range heldPrefix {
+		trimmed := strings.TrimSpace(frame)
+		if !strings.HasPrefix(trimmed, "{") {
+			continue
+		}
+		switch typedFrameName(trimmed) {
+		case "message_stop", "response.completed", "response.failed", "response.incomplete":
+			return true
+		}
+		if strings.Contains(trimmed, `"finish_reason":"`) || strings.Contains(trimmed, `"stop_reason":"`) ||
+			strings.Contains(trimmed, `"finishReason":"`) {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldHoldStructuralPrefix 判断本次中继是否适用「结构帧前缀扣留」。
+//
+// 图片与音频中继把上游错误事件当作内联载荷交付给客户端（正常 EOF 收尾即成功
+// 路径，见下方流中断判定注释），扣留这些帧会改变既有语义，因此只对文本类中继
+// 启用。文本类中继里错误帧一律是「本次尝试失败」的信号，扣留后由扫描器收尾时
+// 归因并换渠道。
+func shouldHoldStructuralPrefix(info *relaycommon.RelayInfo) bool {
+	if info == nil {
+		return false
+	}
+	switch info.RelayMode {
+	case relayconstant.RelayModeImagesGenerations, relayconstant.RelayModeImagesEdits,
+		relayconstant.RelayModeAudioSpeech, relayconstant.RelayModeAudioTranscription,
+		relayconstant.RelayModeAudioTranslation:
+		return false
+	}
+	return true
 }
 
 // teardownOwnedByUs 判断 scanner 退出时的读错误是否由我们自己的收尾动作造成。

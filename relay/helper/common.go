@@ -445,6 +445,146 @@ func FrameCarriesVisibleContent(data string) bool {
 	return true
 }
 
+// FrameIsHoldablePrefix reports whether an SSE data frame may be held back
+// until the first visible-content frame arrives, i.e. it provably carries no
+// payload the client would render.
+//
+// This is the inverse direction of FrameCarriesVisibleContent and deliberately
+// much narrower: holding a frame delays the HTTP 200 commit (that is the point),
+// but mistakenly holding real output would withhold it. So only explicitly
+// recognized structural shapes qualify:
+//   - upstream error frames (failed attempts, never rendered as answers),
+//   - OpenAI role-only / empty-choice / usage-only frames,
+//   - a short whitelist of typed lifecycle events (message_start, ping, ...).
+//
+// Audio/image chunks and unrecognized typed events return false and are
+// delivered immediately, exactly as before.
+func FrameIsHoldablePrefix(data string) bool {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" || trimmed == "[DONE]" {
+		return true
+	}
+	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		return false
+	}
+	if frameIsUpstreamError(trimmed) {
+		return true
+	}
+
+	// OpenAI chat.completions：role-only / 空 delta / 空 choices 都是结构帧。
+	if strings.Contains(trimmed, `"choices"`) {
+		if strings.Contains(trimmed, `"choices":null`) || strings.Contains(trimmed, `"choices": null`) ||
+			strings.Contains(trimmed, `"choices":[]`) || strings.Contains(trimmed, `"choices": []`) {
+			return true
+		}
+		if strings.Contains(trimmed, `"tool_calls"`) || strings.Contains(trimmed, `"function_call"`) {
+			return false
+		}
+		return !hasNonEmptyField(trimmed, "content") &&
+			!hasNonEmptyField(trimmed, "reasoning_content") &&
+			!hasNonEmptyField(trimmed, "reasoning") &&
+			!hasNonEmptyField(trimmed, "thinking") &&
+			!hasNonEmptyField(trimmed, "text") &&
+			!hasNonEmptyField(trimmed, "finish_reason") &&
+			!hasNonEmptyField(trimmed, "refusal") &&
+			!hasNonEmptyField(trimmed, "audio") &&
+			!hasNonEmptyField(trimmed, "annotations")
+	}
+
+	// usage-only 记账帧。
+	if (strings.Contains(trimmed, `"prompt_tokens"`) || strings.Contains(trimmed, `"total_tokens"`) ||
+		strings.Contains(trimmed, `"completion_tokens"`) || strings.Contains(trimmed, `"input_tokens"`) ||
+		strings.Contains(trimmed, `"output_tokens"`)) &&
+		!hasNonEmptyField(trimmed, "content") &&
+		!hasNonEmptyField(trimmed, "text") &&
+		!hasNonEmptyField(trimmed, "delta") &&
+		!hasNonEmptyField(trimmed, "audio") &&
+		!hasNonEmptyField(trimmed, "result") &&
+		!hasNonEmptyField(trimmed, "partial_image_b64") {
+		return true
+	}
+
+	// 明确无载荷的 typed 生命周期事件。其余 typed event（含音频/图片分片、
+	// 未知事件）一律按「可能带载荷」处理，立即下发。
+	//
+	// 「*.done」类事件不扣留：response.output_item.done / content_part.done 携带
+	// 的是已经成形的完整载荷（图片 base64、函数参数、正文），属于答案本身。
+	// 「*.added / *_start」类事件形态两可，只有确认没有载荷字段时才扣留。
+	if strings.Contains(trimmed, `"type"`) {
+		if strings.Contains(trimmed, `"tool_use"`) || strings.Contains(trimmed, `"tool_calls"`) ||
+			strings.Contains(trimmed, `"function_call"`) || strings.Contains(trimmed, `"functionCall"`) ||
+			strings.Contains(trimmed, `"input_json_delta"`) || strings.Contains(trimmed, `"inlineData"`) {
+			return false
+		}
+		switch typedFrameName(trimmed) {
+		case "message_start", "message_stop", "content_block_stop", "ping",
+			"response.created", "response.in_progress":
+			return true
+		case "message_delta":
+			// 收尾帧正常只带 stop_reason/usage；带正文载荷的不扣留。
+			return !hasNonEmptyField(trimmed, "text") &&
+				!hasNonEmptyField(trimmed, "thinking") &&
+				!hasNonEmptyField(trimmed, "content")
+		case "content_block_start", "response.output_item.added", "response.content_part.added":
+			return !hasNonEmptyField(trimmed, "text") &&
+				!hasNonEmptyField(trimmed, "content") &&
+				!hasNonEmptyField(trimmed, "delta") &&
+				!hasNonEmptyField(trimmed, "thinking") &&
+				!hasNonEmptyField(trimmed, "arguments") &&
+				!hasNonEmptyField(trimmed, "result") &&
+				!hasNonEmptyField(trimmed, "data") &&
+				!hasNonEmptyField(trimmed, "partial_image_b64") &&
+				!hasNonEmptyField(trimmed, "audio")
+		}
+		return false
+	}
+	return false
+}
+
+// frameIsUpstreamError 判断数据帧是否为上游错误信封（{"error":{...}} 或
+// {"error":"..."}）。错误帧不携带答案，文本类中继会把它当作本次尝试失败。
+func frameIsUpstreamError(data string) bool {
+	var probe struct {
+		Error any `json:"error"`
+	}
+	if err := common.UnmarshalJsonStr(data, &probe); err != nil {
+		return false
+	}
+	switch v := probe.Error.(type) {
+	case nil:
+		return false
+	case map[string]any:
+		return len(v) > 0
+	case string:
+		return strings.TrimSpace(v) != ""
+	default:
+		return true
+	}
+}
+
+// typedFrameName 取数据帧首个 "type" 字段的值；取不到返回空串。
+func typedFrameName(data string) string {
+	const key = `"type"`
+	idx := strings.Index(data, key)
+	if idx < 0 {
+		return ""
+	}
+	tail := data[idx+len(key):]
+	colon := strings.IndexByte(tail, ':')
+	if colon < 0 {
+		return ""
+	}
+	val := strings.TrimLeft(tail[colon+1:], " \t\r\n")
+	if len(val) < 2 || val[0] != '"' {
+		return ""
+	}
+	end := strings.IndexByte(val[1:], '"')
+	if end < 0 {
+		return ""
+	}
+	return val[1 : 1+end]
+}
+
 func hasNonEmptyField(data string, field string) bool {
 	target := `"` + field + `"`
 	idx := strings.Index(data, target)
