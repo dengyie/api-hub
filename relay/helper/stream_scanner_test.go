@@ -1426,3 +1426,235 @@ func TestStreamScannerHandler_HoldsStructuralPrefix_HeldFramesNotCountedVisible(
 	assert.Zero(t, info.ReceivedVisibleContentBytes,
 		"被扣留的结构帧不得计入可见内容字节数")
 }
+
+// ---------- 「可扣留 ⇒ 不可见」不变量与投递中止 ----------
+
+// FrameIsHoldablePrefix 是 FrameCarriesVisibleContent 的窄反向：任何被判为
+// 「可以扣留」的帧都绝不能被判为「承载可见内容」。上一版就是在这里出的问题——
+// Claude 的 message_delta 带 stop_reason 时被两边同时认领，于是被扣留的收尾帧
+// 提前计进了可见内容字节数，下游据此误判「已交付内容」。
+//
+// 两个判定各自演化时最容易漂移，所以用一份真实帧样本把它们钉在一起：
+// 命中即说明扣留会吞掉（或提前提交）本该给客户端的内容。
+func TestFrameHoldablePrefixImpliesNoVisibleContent(t *testing.T) {
+	t.Parallel()
+
+	frames := []string{
+		``,
+		`[DONE]`,
+		// OpenAI chat.completions
+		`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"}}]}`,
+		`{"id":"c1","choices":[]}`,
+		`{"id":"c1","choices":null}`,
+		`{"id":"c1","usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}`,
+		`{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"}}]}`,
+		`{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`,
+		// 上游错误信封
+		`{"error":{"message":"boom"}}`,
+		`{"error":"boom"}`,
+		// Claude Messages
+		`{"type":"ping"}`,
+		`{"type":"message_start","message":{"id":"m1","role":"assistant","content":[]}}`,
+		`{"type":"message_start","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"prefill"}]}}`,
+		`{"type":"message_stop"}`,
+		`{"type":"content_block_stop","index":1}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hi"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"text":"late payload"}`,
+		`{"delta":{"type":"text_delta"},"type":"message_delta"}`,
+		// OpenAI Responses
+		`{"type":"response.created","response":{"id":"r1","output":[]}}`,
+		`{"type":"response.in_progress","response":{"id":"r1","output":[]}}`,
+		`{"type":"response.output_item.added","item":{"type":"message","content":[]}}`,
+		`{"type":"response.content_part.added","part":{"type":"output_text","text":""}}`,
+		`{"type":"response.output_text.delta","delta":"hi"}`,
+		// 顶层 type 出现在嵌套 type 之后（Go map / 代理重排序列化的形态）
+		`{"message":{"type":"message"},"type":"message_start"}`,
+		`{"content_block":{"type":"text","text":""},"index":0,"type":"content_block_start"}`,
+	}
+
+	for _, frame := range frames {
+		if FrameIsHoldablePrefix(frame) {
+			assert.False(t, FrameCarriesVisibleContent(frame),
+				"帧同时被判为可扣留与可见，扣留会吞掉内容或提前提交响应：%s", frame)
+		}
+	}
+}
+
+// typedFrameName 必须解析顶层 type。子串法取到嵌套对象里的 type 时，结构帧会被
+// 当成「未知形态」立即下发，扣留保护在那种序列化下静默失效。
+func TestTypedFrameNameUsesTopLevelType(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]string{
+		`{"type":"message_start"}`:                                                 "message_start",
+		`{"message":{"type":"message"},"type":"message_start"}`:                    "message_start",
+		`{"content_block":{"type":"text"},"index":0,"type":"content_block_start"}`: "content_block_start",
+		`{"delta":{"type":"text_delta"},"type":"message_delta"}`:                   "message_delta",
+		`{"type":123}`:    "",
+		`{"type":null}`:   "",
+		`{"no_type":"x"}`: "",
+		`not-json`:        "",
+	}
+	for in, want := range cases {
+		assert.Equal(t, want, typedFrameName(in), "input: %s", in)
+	}
+}
+
+// 嵌套 type 不能击穿扣留：上游在出正文前报错时，客户端必须一个字节都收不到，
+// 否则 HTTP 200 已提交，换渠道重试对客户端不可见（本条即生产事故的形态）。
+func TestStreamScannerHandler_HoldsStructuralPrefix_NestedTypeDoesNotCommit(t *testing.T) {
+	t.Parallel()
+
+	// Go map / 代理重排序列化后 "type" 不再排在最前。
+	startFrame := `{"content_block":{"type":"text","text":""},"index":0,"type":"content_block_start"}`
+	errFrame := `{"error":{"message":"Mistral Vibe (Auto): Too many live Vibe ACP sessions"}}`
+	body := "data: " + startFrame + "\n" + "data: " + errFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	var brokenErr *loadbalancer.StreamBrokenError
+	require.ErrorAs(t, err, &brokenErr)
+	assert.Equal(t, "upstream_error_frame", brokenErr.Reason)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, got, "结构帧与错误帧都不得下发")
+	assert.False(t, c.Writer.Written())
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+}
+
+// 帧数上限是兜底而不是「等超时」：结构帧刷屏到上限必须立刻放行，
+// 否则上游用结构帧刷屏时客户端要白等满扣留窗口。
+func TestStreamScannerHandler_HoldsStructuralPrefix_FrameCapFlushesWithoutTimeout(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	pr, pw := io.Pipe()
+	c, resp, info := setupStreamTest(t, pr)
+
+	var mu sync.Mutex
+	var got []string
+	done := make(chan error, 1)
+	go func() {
+		done <- StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+			mu.Lock()
+			got = append(got, data)
+			mu.Unlock()
+		})
+	}()
+
+	var b strings.Builder
+	for range maxHeldPrefixFrames {
+		b.WriteString("data: " + roleFrame + "\n")
+	}
+	_, err := pw.Write([]byte(b.String()))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == maxHeldPrefixFrames
+	}, holdPrefixTimeout-500*time.Millisecond, 20*time.Millisecond,
+		"达到帧数上限必须立即放行，不能等扣留超时")
+
+	_, err = pw.Write([]byte("data: [DONE]\n"))
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream to finish")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Len(t, got, maxHeldPrefixFrames)
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+}
+
+// 收尾帧与 usage 合并成一帧（vLLM 等实现把 finish_reason 与 usage 放在同一个 chunk）：
+// 它是「答案已结束」的可见事件，必须放行扣留前缀、被计为可见内容，且不能被当成空帧丢掉。
+func TestStreamScannerHandler_FinishWithUsageFrameFlushesAndCountsVisible(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	finalFrame := `{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`
+	body := "data: " + roleFrame + "\n" + "data: " + finalFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{roleFrame, finalFrame}, got)
+	assert.Equal(t, len(finalFrame), info.ReceivedVisibleContentBytes,
+		"带 finish_reason 的收尾帧属于已交付内容")
+}
+
+// 投递等待的三个中止条件：写入协程退出（stop）、流取消（streamDone）、
+// 客户端断开（clientDone），以及等待超时。缺了 clientDone，慢客户端写阻塞时
+// 只有写超时能解开等待；缺了超时上界，病态读速能把 scanner 协程钉住数十分钟。
+func TestDeliverFrameWithinAborts(t *testing.T) {
+	t.Parallel()
+
+	// 无接收方：除了下面的中止条件，投递只能靠对应分支退出。
+	full := make(chan string)
+
+	closed := make(chan struct{})
+	close(closed)
+	closedStop := make(chan bool)
+	close(closedStop)
+
+	t.Run("client gone", func(t *testing.T) {
+		t.Parallel()
+		start := time.Now()
+		assert.False(t, deliverFrameWithin(nil, make(chan bool), closed, full, "frame", 0))
+		assert.Less(t, time.Since(start), time.Second)
+	})
+
+	t.Run("stream cancelled", func(t *testing.T) {
+		t.Parallel()
+		assert.False(t, deliverFrameWithin(closed, make(chan bool), make(chan struct{}), full, "frame", 0))
+	})
+
+	t.Run("writer stopped", func(t *testing.T) {
+		t.Parallel()
+		assert.False(t, deliverFrameWithin(nil, closedStop, make(chan struct{}), full, "frame", 0))
+	})
+
+	t.Run("wait bound reached", func(t *testing.T) {
+		t.Parallel()
+		start := time.Now()
+		assert.False(t, deliverFrameWithin(nil, make(chan bool), make(chan struct{}), full, "frame", 30*time.Millisecond))
+		elapsed := time.Since(start)
+		assert.GreaterOrEqual(t, elapsed, 25*time.Millisecond)
+		assert.Less(t, elapsed, time.Second)
+	})
+
+	t.Run("delivered without bound", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan string, 1)
+		assert.True(t, deliverFrameWithin(nil, make(chan bool), make(chan struct{}), out, "frame", 0))
+		assert.Equal(t, "frame", <-out)
+	})
+}

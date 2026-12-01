@@ -52,6 +52,14 @@ const (
 	// 取值 2s：上游在出正文前报错的失败（本次事故那一类）都在结构帧后毫秒级
 	// 到达，2s 足够把它们留住；再长就只是牺牲首帧延迟去赌一个极小概率的慢故障。
 	holdPrefixTimeout = 2 * time.Second
+	// heldPrefixFlushTimeout 是「整段放行扣留前缀」的总时长上界。
+	//
+	// 单帧交付的阻塞由 streamWriteTimeout（每次写前续期）兜底，但那只能保证
+	// 「每次写都会结束」，挡不住「客户端每 29s 读一字节」这种病态读速把一段
+	// 256 帧的前缀拖成数小时。放行发生在 scanner 协程里且持有 holdMu，拖住它
+	// 等于让过期放行与收尾一起停摆。正常客户端排空前缀是毫秒级，超过一个写
+	// 超时窗口还没排空，连接在实践中已不可用，丢弃剩余帧收尾。
+	heldPrefixFlushTimeout = streamWriteTimeout
 )
 
 func getScannerBufferSize() int {
@@ -378,18 +386,48 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	dataChan := make(chan string, 10)
 
-	// deliver 把一帧交给下游写入协程；false 表示流已被停止或客户端已断开，
-	// 调用方必须立即退出扫描循环。
+	// deliverOne 把一帧交给下游写入协程；false 表示流已被停止、客户端已断开或
+	// 本次投递的等待时间用尽，调用方必须立即退出扫描循环。
+	deliverOne := func(frame string, timeout time.Duration) bool {
+		return deliverFrameWithin(ctx.Done(), stopChan, c.Request.Context().Done(), dataChan, frame, timeout)
+	}
+
 	deliver := func(frame string) bool {
-		select {
-		case dataChan <- frame:
-			deliveredFrames.Add(1)
+		return deliverOne(frame, 0)
+	}
+
+	// flushHeldPrefixLocked 按原序放行扣留的结构帧前缀。调用方必须持有 holdMu：
+	// 到期放行、正文到达放行、干净收尾放行三个入口共用这一处，顺序与可见内容
+	// 计数才不会分叉。
+	//
+	// 返回 false 表示下游已停止接收或整段放行超时（剩余帧被丢弃），调用方应
+	// 收尾。可见内容字节数按「真正放行的帧」累计——被扣留的帧从未下发，提前
+	// 计数会让下游误判「已交付内容」，既阻断透明重试，也让零交付断流无法清掉
+	// 会话绑定。
+	flushHeldPrefixLocked := func() bool {
+		if len(heldPrefix) == 0 {
+			holdingPrefix = false
 			return true
-		case <-ctx.Done():
-			return false
-		case <-stopChan:
-			return false
 		}
+		deadline := time.Now().Add(heldPrefixFlushTimeout)
+		ok := true
+		for _, frame := range heldPrefix {
+			remaining := time.Until(deadline)
+			if remaining <= 0 || !deliverOne(frame, remaining) {
+				ok = false
+				break
+			}
+			if FrameCarriesVisibleContent(frame) {
+				info.ReceivedVisibleContentBytes += len(frame)
+			}
+		}
+		heldPrefix, heldPrefixBytes = nil, 0
+		holdingPrefix = false
+		if !ok {
+			logger.LogWarn(c, fmt.Sprintf("结构帧前缀放行未完成（下游停止接收或 %s 内未排空），丢弃剩余帧并收尾",
+				heldPrefixFlushTimeout))
+		}
+		return ok
 	}
 
 	// dispatchFrame 决定一帧的下场：继续扣留、按序放行扣留前缀后交付、或直接交付。
@@ -416,32 +454,22 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				// 不能为了一次可能的换渠道而把内存和延迟无上界地拖住。
 				logger.LogWarn(c, fmt.Sprintf("结构帧前缀超过上限（frames=%d, bytes=%d）仍无可见内容，放行并提交响应",
 					len(heldPrefix), heldPrefixBytes))
-				holdingPrefix = false
-				for _, frame := range heldPrefix {
-					if !deliver(frame) {
-						return false
-					}
-				}
-				heldPrefix, heldPrefixBytes = nil, 0
-				return true
+				// 当前帧已经追加进 heldPrefix，放行即包含它，不能再单独交付一次。
+				return flushHeldPrefixLocked()
 			}
 			// 当前帧可交付（可见内容或未知形态）：先按序放行扣留的
 			// 前缀，再交付当前帧，协议状态机看到的事件顺序不变。
-			holdingPrefix = false
-			for _, frame := range heldPrefix {
-				if !deliver(frame) {
-					return false
-				}
+			if !flushHeldPrefixLocked() {
+				return false
 			}
-			heldPrefix, heldPrefixBytes = nil, 0
 		}
 		// 其中真正会渲染给用户的字节数：role/typed 状态帧不算交付，
 		// 断流后仍可安全换渠道重试。
 		//
-		// 只计真正放行的帧：被扣留的帧即使形态上被判为「可见」（例如 Claude 的
-		// message_delta 带 stop_reason 时 FrameCarriesVisibleContent 会返回 true），
-		// 它们从未下发，计数一旦提前加上，下游就会误判「已经交付过内容」，
-		// 既阻断透明重试，也让零交付断流无法清掉会话绑定。
+		// 只计真正放行的帧。扣留前缀的放行由 flushHeldPrefixLocked 按同一口径
+		// 计数；「可扣留 ⇒ 不可见」由 common 里共用的字段清单保证（曾经 Claude
+		// 的 message_delta 同时被判为可扣留与可见，提前计入可见字节数，让下游
+		// 误判「已交付内容」，既阻断透明重试，也让零交付断流无法清掉会话绑定）。
 		if FrameCarriesVisibleContent(data) {
 			info.ReceivedVisibleContentBytes += len(data)
 		}
@@ -473,13 +501,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		}
 		logger.LogWarn(c, fmt.Sprintf("结构帧扣留超时（%s, frames=%d, bytes=%d）仍无可见内容，按原序放行并提交响应",
 			holdPrefixTimeout, len(heldPrefix), heldPrefixBytes))
-		holdingPrefix = false
-		for _, frame := range heldPrefix {
-			if !deliver(frame) {
-				break
-			}
-		}
-		heldPrefix, heldPrefixBytes = nil, 0
+		flushHeldPrefixLocked()
 	}
 
 	wg.Add(1)
@@ -503,6 +525,12 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				// 首个数据已交付客户端：关闭透明重试窗口，允许 ping 启动
 				signalFirstByteDelivered()
 			}()
+			// 「已交付」按写入协程真正处理过的帧计：入队只代表数据交给了缓冲通道，
+			// 写入协程可能在这之前就因 handler 停止/panic 退出，那些帧客户端从未见过。
+			// 零交付判定（空流换渠道、断流归因、渠道失败记账）必须基于实际处理口径，
+			// 否则一条「只有结构帧 + handler 提前停止」的流会被记成已经交付过内容。
+			// 计数放在 IsStopped 之前：触发停止的那一帧已经写给了客户端。
+			deliveredFrames.Add(1)
 			if sr.IsStopped() {
 				return
 			}
@@ -541,12 +569,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				// 干净收尾：按原序放行扣留的结构帧，保持「上游合法空回复」的既有
 				// 语义（handler 需要看到 message_stop / response.completed 才能完成
 				// 记账）。异常收尾则整体丢弃，让下游判定在未提交的连接上换渠道。
-				holdingPrefix = false
-				for _, frame := range heldPrefix {
-					if !deliver(frame) {
-						break
-					}
-				}
+				flushHeldPrefixLocked()
 			}
 			// 扫描器退出后扣留状态不再有意义：清空并标记结束，让可能迟到的
 			// 定时器回调（Stop 竞争窗口内已启动）立即变成空操作。

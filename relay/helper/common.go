@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/logger"
@@ -422,15 +423,17 @@ func FrameCarriesVisibleContent(data string) bool {
 			strings.Contains(trimmed, `"input_json_delta"`) {
 			return true
 		}
-		return hasNonEmptyField(trimmed, "text") ||
-			hasNonEmptyField(trimmed, "delta") ||
-			hasNonEmptyField(trimmed, "content") ||
-			hasNonEmptyField(trimmed, "reasoning_content") ||
-			hasNonEmptyField(trimmed, "reasoning") ||
-			hasNonEmptyField(trimmed, "thinking") ||
-			hasNonEmptyField(trimmed, "refusal") ||
-			hasNonEmptyField(trimmed, "stop_reason") ||
-			hasNonEmptyField(trimmed, "finish_reason")
+		// Claude 的 message_delta 是收尾事件（stop_reason / usage）。它被判为
+		// 「可扣留」就说明它不带正文载荷，这里必须给出同一个答案：否则
+		// 「可扣留 ⇒ 不可见」这条不变量被打破，被扣留的收尾帧会被算成已交付
+		// 内容，既挡住透明重试，也让空回复无法清掉会话绑定。
+		//
+		// 先用子串预筛再解析顶层 type：这一步在每一帧上都会跑，不能让图片/音频
+		// 那种数 MB 的分片也去整帧 JSON 解析。
+		if strings.Contains(trimmed, `"message_delta"`) && typedFrameName(trimmed) == "message_delta" {
+			return frameHasVisiblePayload(trimmed, "text", "thinking", "content")
+		}
+		return frameHasVisiblePayload(trimmed, visiblePayloadFields...)
 	}
 
 	// Usage-only frames are accounting metadata, not answer text.
@@ -443,6 +446,56 @@ func FrameCarriesVisibleContent(data string) bool {
 	}
 
 	return true
+}
+
+// deliverFrameWithin 把一帧投进下游写入通道，返回 false 表示不该再投递：
+// 流已取消、写入协程已退出、客户端已断开，或等待超过 timeout。
+//
+// timeout > 0 时给本次投递设上界。下游写阻塞（客户端读得慢）本质是背压，该等；
+// 但「一次性连续放行数十帧扣留前缀」没有上界时，病态读速能把 scanner 协程钉住
+// 数十分钟，过期放行与收尾一起停摆。
+//
+// clientDone 必须参与等待：慢客户端把 TCP 缓冲写满时，写入协程一直阻塞在写调用
+// 里，stop 要等它返回才会关闭；只有客户端请求上下文能在客户端真的断开（写阻塞
+// 最常见的成因）时立刻解开等待，不必耗满写超时。
+func deliverFrameWithin(streamDone <-chan struct{}, stop <-chan bool, clientDone <-chan struct{}, out chan<- string, frame string, timeout time.Duration) bool {
+	var timeoutC <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutC = timer.C
+	}
+	select {
+	case out <- frame:
+		return true
+	case <-streamDone:
+		return false
+	case <-stop:
+		return false
+	case <-clientDone:
+		return false
+	case <-timeoutC:
+		return false
+	}
+}
+
+// visiblePayloadFields 是 typed event 里「承载正文」的字段清单。可见性判定与
+// 扣留判定共用它：一旦两处各写一份，就必然漂移出「既被判为可扣留、又被判为
+// 可见」的帧（Claude 的 message_delta 正是这样漏过一版的）。
+var visiblePayloadFields = []string{
+	"text", "delta", "content",
+	"reasoning_content", "reasoning", "thinking",
+	"refusal", "stop_reason", "finish_reason",
+}
+
+// frameHasVisiblePayload 报告帧里是否出现任一非空的正文载荷字段。
+func frameHasVisiblePayload(data string, fields ...string) bool {
+	for _, field := range fields {
+		if hasNonEmptyField(data, field) {
+			return true
+		}
+	}
+	return false
 }
 
 // FrameIsHoldablePrefix reports whether an SSE data frame may be held back
@@ -519,17 +572,18 @@ func FrameIsHoldablePrefix(data string) bool {
 		switch typedFrameName(trimmed) {
 		case "message_start", "message_stop", "content_block_stop", "ping",
 			"response.created", "response.in_progress":
-			return true
+			// 生命周期事件默认无载荷，但协议允许它们在 data 里内联内容
+			// （如 assistant 预填时 message_start 直接带 content）。带上任何
+			// 正文载荷就属于答案，不能扣留——与 FrameCarriesVisibleContent
+			// 用同一份字段清单判定，保证两者永远互斥。
+			return !frameHasVisiblePayload(trimmed, visiblePayloadFields...)
 		case "message_delta":
 			// 收尾帧正常只带 stop_reason/usage；带正文载荷的不扣留。
-			return !hasNonEmptyField(trimmed, "text") &&
-				!hasNonEmptyField(trimmed, "thinking") &&
-				!hasNonEmptyField(trimmed, "content")
+			return !frameHasVisiblePayload(trimmed, "text", "thinking", "content")
 		case "content_block_start", "response.output_item.added", "response.content_part.added":
-			return !hasNonEmptyField(trimmed, "text") &&
-				!hasNonEmptyField(trimmed, "content") &&
-				!hasNonEmptyField(trimmed, "delta") &&
-				!hasNonEmptyField(trimmed, "thinking") &&
+			// 除通用可见载荷外，这一批事件还可能内联原始载荷（工具参数、图片
+			// base64、音频、函数返回），出现即属于答案本身，不能扣留。
+			return !frameHasVisiblePayload(trimmed, visiblePayloadFields...) &&
 				!hasNonEmptyField(trimmed, "arguments") &&
 				!hasNonEmptyField(trimmed, "result") &&
 				!hasNonEmptyField(trimmed, "data") &&
@@ -562,27 +616,24 @@ func frameIsUpstreamError(data string) bool {
 	}
 }
 
-// typedFrameName 取数据帧首个 "type" 字段的值；取不到返回空串。
+// typedFrameName 取数据帧顶层的 "type" 字段值；取不到返回空串。
+//
+// 必须走 JSON 解析而不是找第一个 `"type"` 子串：嵌套对象里先出现的 `"type"`
+// （例如 `{"message":{"type":"message"},"type":"message_start"}` 或
+// `{"index":0,"content_block":{"type":"text"}}`）会让子串法返回内层类型，
+// 于是本应扣留的结构帧被判成「未知形态」立即下发、提前提交 HTTP 200，
+// 扣留保护在这种序列化下静默失效（失败方向是静默，不是报错，最难发现）。
+//
+// 解析失败或 type 不是非空字符串时返回空串，调用方按「未知形态」处理
+// （立即下发，fail-open），与扣留判定「只扣明确无载荷的帧」一致。
 func typedFrameName(data string) string {
-	const key = `"type"`
-	idx := strings.Index(data, key)
-	if idx < 0 {
+	var probe struct {
+		Type string `json:"type"`
+	}
+	if err := common.UnmarshalJsonStr(data, &probe); err != nil {
 		return ""
 	}
-	tail := data[idx+len(key):]
-	colon := strings.IndexByte(tail, ':')
-	if colon < 0 {
-		return ""
-	}
-	val := strings.TrimLeft(tail[colon+1:], " \t\r\n")
-	if len(val) < 2 || val[0] != '"' {
-		return ""
-	}
-	end := strings.IndexByte(val[1:], '"')
-	if end < 0 {
-		return ""
-	}
-	return val[1 : 1+end]
+	return probe.Type
 }
 
 func hasNonEmptyField(data string, field string) bool {
