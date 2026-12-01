@@ -262,5 +262,6 @@ func CacheUpdateChannel(channel *Channel) {
 	// channelSyncLock.RLock (via loadPricingAdvancedCustomConfigs); acquiring
 	// updatePricingLock while holding channelSyncLock would be an AB-BA deadlock.
 	channelSyncLock.Unlock()
+	InvalidateChannelQuotaCapState(channel.Id)
 	InvalidatePricingCache()
 }

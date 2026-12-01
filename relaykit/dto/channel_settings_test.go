@@ -2,6 +2,7 @@ package dto
 
 import (
 	"encoding/json"
+	"math"
 	"regexp"
 	"testing"
 
@@ -786,6 +787,54 @@ func TestValidateFingerprint(t *testing.T) {
 			err := (&ChannelSettings{ClientFingerprint: mode}).ValidateFingerprint()
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "client_fingerprint")
+		})
+	}
+}
+
+func TestChannelSettingsQuotaLimitsJSONRoundTripAndValidation(t *testing.T) {
+	encoded, err := json.Marshal(ChannelSettings{})
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), "max_quota_usd")
+	assert.NotContains(t, string(encoded), "monthly_quota_usd")
+	assert.NotContains(t, string(encoded), "quota_reset_day")
+
+	configured := ChannelSettings{
+		MaxQuotaUSD:     250.5,
+		MonthlyQuotaUSD: 90,
+		QuotaResetDay:   26,
+	}
+	encoded, err = json.Marshal(configured)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"max_quota_usd":250.5`)
+	assert.Contains(t, string(encoded), `"monthly_quota_usd":90`)
+	assert.Contains(t, string(encoded), `"quota_reset_day":26`)
+
+	var decoded ChannelSettings
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	assert.Equal(t, 250.5, decoded.MaxQuotaUSD)
+	assert.Equal(t, 90.0, decoded.MonthlyQuotaUSD)
+	assert.Equal(t, 26, decoded.QuotaResetDay)
+	assert.Equal(t, 26, decoded.NormalizedQuotaResetDay())
+	assert.Equal(t, 1, (ChannelSettings{}).NormalizedQuotaResetDay())
+
+	require.NoError(t, (*ChannelSettings)(nil).ValidateQuotaLimits())
+	require.NoError(t, (&ChannelSettings{}).ValidateQuotaLimits())
+	require.NoError(t, configured.ValidateQuotaLimits())
+	require.NoError(t, (&ChannelSettings{MaxQuotaUSD: MaxChannelQuotaUSD, QuotaResetDay: 28}).ValidateQuotaLimits())
+
+	invalid := map[string]ChannelSettings{
+		"negative max":       {MaxQuotaUSD: -0.01},
+		"overflow max":       {MaxQuotaUSD: MaxChannelQuotaUSD + 1},
+		"nan max":            {MaxQuotaUSD: math.NaN()},
+		"inf monthly":        {MonthlyQuotaUSD: math.Inf(1)},
+		"negative monthly":   {MonthlyQuotaUSD: -1},
+		"reset day negative": {QuotaResetDay: -1},
+		"reset day 29":       {QuotaResetDay: 29},
+	}
+	for name, setting := range invalid {
+		t.Run(name, func(t *testing.T) {
+			s := setting
+			require.Error(t, s.ValidateQuotaLimits())
 		})
 	}
 }

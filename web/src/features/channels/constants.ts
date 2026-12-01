@@ -488,6 +488,9 @@ export const FIELD_PLACEHOLDERS = {
   // 在非英文界面原样显示英文句子。
   TTFT_TIMEOUT_MS: '30000',
   HEADER_TIMEOUT_MS: '15000',
+  MAX_QUOTA_USD: '0',
+  MONTHLY_QUOTA_USD: '90',
+  QUOTA_RESET_DAY: '1',
   TEST_MODEL: 'Model to use for testing',
   TAG: 'Optional tag for grouping channels',
   REMARK: 'Optional notes about this channel',
@@ -514,6 +517,12 @@ export const FIELD_DESCRIPTIONS = {
     'Streaming first-token timeout in milliseconds. 0 or empty inherits loadbalancer.yaml — including a channel-level value already set there, so 0 does not mean "no timeout". A value here overrides the YAML for this channel.',
   HEADER_TIMEOUT_MS:
     'Upstream response-header timeout in milliseconds. 0 or empty inherits loadbalancer.yaml. The effective value is the smaller of this and the first-token timeout.',
+  MAX_QUOTA_USD:
+    'Hard cumulative spending cap in USD for this channel. 0 or empty means unlimited. Once reached, routing skips this channel immediately.',
+  MONTHLY_QUOTA_USD:
+    'Hard monthly spending cap in USD (e.g., 90 for a $100 monthly credit buffer). 0 or empty means unlimited. Automatically resumes on the next reset day.',
+  QUOTA_RESET_DAY:
+    'UTC day of month (1-28) when the monthly spending cap resets at 00:00 UTC. 0 or empty defaults to day 1.',
   TEST_MODEL: 'Model to use when testing channel connectivity',
   AUTO_BAN: 'Automatically disable channel on repeated failures',
   STATUS_CODE_MAPPING: 'Map response status codes (JSON format)',

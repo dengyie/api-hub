@@ -2341,6 +2341,91 @@ export function ChannelMutateDrawer({
             </FormItem>
           )}
         />
+
+        <FormField
+          control={form.control}
+          name='max_quota_usd'
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>{t('Max Quota (USD)')}</FormLabel>
+              <FormControl>
+                <Input
+                  type='number'
+                  min='0'
+                  step='any'
+                  placeholder={t(FIELD_PLACEHOLDERS.MAX_QUOTA_USD)}
+                  value={field.value ?? ''}
+                  onChange={(e) =>
+                    field.onChange(
+                      e.target.value === '' ? undefined : Number(e.target.value)
+                    )
+                  }
+                />
+              </FormControl>
+              <FormDescription>
+                {t(FIELD_DESCRIPTIONS.MAX_QUOTA_USD)}
+              </FormDescription>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+
+        <FormField
+          control={form.control}
+          name='monthly_quota_usd'
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>{t('Monthly Quota (USD)')}</FormLabel>
+              <FormControl>
+                <Input
+                  type='number'
+                  min='0'
+                  step='any'
+                  placeholder={t(FIELD_PLACEHOLDERS.MONTHLY_QUOTA_USD)}
+                  value={field.value ?? ''}
+                  onChange={(e) =>
+                    field.onChange(
+                      e.target.value === '' ? undefined : Number(e.target.value)
+                    )
+                  }
+                />
+              </FormControl>
+              <FormDescription>
+                {t(FIELD_DESCRIPTIONS.MONTHLY_QUOTA_USD)}
+              </FormDescription>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+
+        <FormField
+          control={form.control}
+          name='quota_reset_day'
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>{t('Monthly Quota Reset Day (UTC)')}</FormLabel>
+              <FormControl>
+                <Input
+                  type='number'
+                  min='0'
+                  max='28'
+                  step='1'
+                  placeholder={t(FIELD_PLACEHOLDERS.QUOTA_RESET_DAY)}
+                  value={field.value ?? ''}
+                  onChange={(e) =>
+                    field.onChange(
+                      e.target.value === '' ? undefined : Number(e.target.value)
+                    )
+                  }
+                />
+              </FormControl>
+              <FormDescription>
+                {t(FIELD_DESCRIPTIONS.QUOTA_RESET_DAY)}
+              </FormDescription>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
       </div>
 
       <FormField

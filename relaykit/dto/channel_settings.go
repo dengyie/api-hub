@@ -2,6 +2,7 @@ package dto
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"slices"
@@ -108,6 +109,58 @@ type ChannelSettings struct {
 	// 生效值取 min(HeaderTimeoutMs, TTFTTimeoutMs)：只配 TTFT 会把响应头闸门
 	// 一起压到 TTFT 以下，这正是「首字更快失败」想要的效果。
 	HeaderTimeoutMs int `json:"header_timeout_ms,omitempty"`
+	// MaxQuotaUSD 单渠道累计总额度硬上限（美元）。0 或未配置表示不限制。
+	// 达到或超过该上限时，选路层实时跳过该渠道（含会话亲和度与钉死渠道）。
+	MaxQuotaUSD float64 `json:"max_quota_usd,omitempty"`
+	// MonthlyQuotaUSD 单渠道月度周期额度硬上限（美元，适用于按月刷新赠金渠道）。
+	// 0 或未配置表示不限制；到达下一周期重置日后自动恢复参与选路。
+	MonthlyQuotaUSD float64 `json:"monthly_quota_usd,omitempty"`
+	// QuotaResetDay 月度额度重置日（UTC 每月 1~28 日 00:00:00）。0 或未配置默认按 1 日重置。
+	QuotaResetDay int `json:"quota_reset_day,omitempty"`
+}
+
+// 渠道级额度硬上限的合法区间。0 表示不限制（QuotaResetDay 为 0 表示默认每月 1 日）。
+const (
+	MaxChannelQuotaUSD      = 1_000_000.0
+	MinChannelQuotaResetDay = 1
+	MaxChannelQuotaResetDay = 28
+)
+
+// NormalizedQuotaResetDay 返回生效的月度重置日（1~28，未配置时默认 1）。
+func (s ChannelSettings) NormalizedQuotaResetDay() int {
+	if s.QuotaResetDay < MinChannelQuotaResetDay || s.QuotaResetDay > MaxChannelQuotaResetDay {
+		return MinChannelQuotaResetDay
+	}
+	return s.QuotaResetDay
+}
+
+// ValidateQuotaLimits 校验渠道级额度硬上限与月度重置日。
+func (s *ChannelSettings) ValidateQuotaLimits() error {
+	if s == nil {
+		return nil
+	}
+	checkUSD := func(name string, value float64) error {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return fmt.Errorf("%s must be a finite number", name)
+		}
+		if value < 0 || value > MaxChannelQuotaUSD {
+			return fmt.Errorf("%s must be between 0 and %.0f USD, got %v", name, MaxChannelQuotaUSD, value)
+		}
+		return nil
+	}
+	if err := checkUSD("max_quota_usd", s.MaxQuotaUSD); err != nil {
+		return err
+	}
+	if err := checkUSD("monthly_quota_usd", s.MonthlyQuotaUSD); err != nil {
+		return err
+	}
+	if s.QuotaResetDay != 0 && (s.QuotaResetDay < MinChannelQuotaResetDay || s.QuotaResetDay > MaxChannelQuotaResetDay) {
+		return fmt.Errorf(
+			"quota_reset_day must be between %d and %d (0 means default day 1), got %d",
+			MinChannelQuotaResetDay, MaxChannelQuotaResetDay, s.QuotaResetDay,
+		)
+	}
+	return nil
 }
 
 // 渠道级超时的合法区间。0 单独表示「继承全局」，不参与区间校验。

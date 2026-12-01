@@ -8,9 +8,11 @@ import (
 
 	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/constant"
+	"github.com/dengyie/apihub/dto"
 	"github.com/dengyie/apihub/loadbalancer"
 	"github.com/dengyie/apihub/model"
 	"github.com/dengyie/apihub/pkg/jsplugin"
+	kitdto "github.com/dengyie/apihub/relaykit/dto"
 	"github.com/dengyie/apihub/setting"
 	"github.com/dengyie/apihub/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -811,3 +813,49 @@ func createTestChannelForSelectWeighted(t *testing.T, db *gorm.DB, id int, group
 // testModel 测试里统一用的模型名。per_model 默认关闭，模型名会被 scopeKey
 // 折叠成渠道级，所以这些用例的语义与 v29.10 一致。
 const testModel = "gpt-4o"
+
+func TestSelectChannelForRequestSkipsAndRejectsPinnedQuotaExhaustedChannel(t *testing.T) {
+	db := setupChannelSelectTest(t)
+	common.MemoryCacheEnabled = false
+	prevUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = 500_000
+	model.ResetAllChannelQuotaCapStates()
+	t.Cleanup(func() {
+		common.QuotaPerUnit = prevUnit
+		model.ResetAllChannelQuotaCapStates()
+	})
+
+	const modelName = "gemini-4-neon"
+	createTestChannelForSelect(t, db, 501, "default", modelName)
+	createTestChannelForSelect(t, db, 502, "default", modelName)
+
+	// Cap channel 501 at $90 and mark $90.10 already consumed
+	var ch501 model.Channel
+	require.NoError(t, db.First(&ch501, 501).Error)
+	ch501.SetSetting(kitdto.ChannelSettings{MaxQuotaUSD: 90})
+	ch501.UsedQuota = 45_050_000
+	require.NoError(t, db.Model(&ch501).Updates(map[string]any{
+		"setting":    ch501.Setting,
+		"used_quota": ch501.UsedQuota,
+	}).Error)
+
+	// 1. Normal routing must skip 501 and pick 502
+	c, retry := newSelectRetryParam(modelName, nil)
+	selected, _, selErr := SelectChannelForRequest(c, modelName, retry)
+	require.Nil(t, selErr)
+	require.NotNil(t, selected)
+	assert.Equal(t, 502, selected.Id)
+
+	// 2. Pinned request to 501 must also be rejected (403 Forbidden)
+	cPin, retryPin := newSelectRetryParam(modelName, nil)
+	GetChannelConstraints(cPin).AddPin(dto.ChannelPin{
+		ChannelId: 501,
+		Source:    dto.PinSourceToken,
+		Rank:      dto.PinRankToken,
+		RetryMode: dto.PinRetrySingleAttempt,
+	})
+	pinnedSelected, _, pinErr := SelectChannelForRequest(cPin, modelName, retryPin)
+	assert.Nil(t, pinnedSelected)
+	require.NotNil(t, pinErr)
+	assert.Equal(t, 403, pinErr.StatusCode)
+}

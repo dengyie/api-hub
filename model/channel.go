@@ -864,7 +864,7 @@ func (channel *Channel) Update() error {
 	// 留痕正是 EnableChannelModel 唯一的准入凭据。与 UpdateChannelStatus 整渠道恢复
 	// 时清留痕是同一条不变量；代价是该模型会再失败一次并被重新禁用一轮，那属于真实
 	// 故障，重试本就是正确行为。三处写入放进同一事务，避免中途失败留下半套状态。
-	return DB.Transaction(func(tx *gorm.DB) error {
+	err := DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(channel).Updates(channel).Error; err != nil {
 			return err
 		}
@@ -882,6 +882,10 @@ func (channel *Channel) Update() error {
 		channel.ChannelInfo.ModelDisabledTime = nil
 		return channel.saveChannelInfo(tx)
 	})
+	if err == nil {
+		InvalidateChannelQuotaCapState(channel.Id)
+	}
+	return err
 }
 
 func (channel *Channel) UpdateResponseTime(responseTime int64) {
@@ -920,6 +924,7 @@ func (channel *Channel) Delete() error {
 	if err := deleteParamStripRulesForChannel(channel.Id); err != nil {
 		common.SysLog(fmt.Sprintf("failed to delete param strip rules for channel %d: %v", channel.Id, err))
 	}
+	InvalidateChannelQuotaCapState(channel.Id)
 	return nil
 }
 
@@ -1365,6 +1370,7 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 }
 
 func UpdateChannelUsedQuota(id int, quota int) {
+	RecordChannelQuotaUsage(id, int64(quota))
 	if common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeChannelUsedQuota, id, quota)
 		return
@@ -1504,6 +1510,9 @@ func (channel *Channel) ValidateSettings() error {
 		return err
 	}
 	if err := channelParams.ValidateTimeouts(); err != nil {
+		return err
+	}
+	if err := channelParams.ValidateQuotaLimits(); err != nil {
 		return err
 	}
 	channelOtherSettings := &dto.ChannelOtherSettings{}

@@ -525,7 +525,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if err != nil {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusBadRequest, i18n.MsgDistributorInvalidChannelId)
 		}
-		if channel.Status != common.ChannelStatusEnabled {
+		if channel.Status != common.ChannelStatusEnabled || model.IsChannelQuotaExhausted(channel) {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
 		}
 		if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
@@ -565,7 +565,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
 			affinityUsable := false
 			preferred, err := model.CacheGetChannel(preferredChannelID)
-			channelDisabled := (err != nil || preferred == nil || preferred.Status != common.ChannelStatusEnabled)
+			channelDisabled := (err != nil || preferred == nil || preferred.Status != common.ChannelStatusEnabled || model.IsChannelQuotaExhausted(preferred))
 			affinitySatisfied := false
 			if !channelDisabled {
 				affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)

@@ -182,7 +182,6 @@ func GetChannelCandidates(group string, modelName string, filters []dto.ChannelF
 
 func cachedChannelCandidates(group string, modelName string, filters []dto.ChannelFilter) (*ChannelCandidates, error) {
 	channelSyncLock.RLock()
-	defer channelSyncLock.RUnlock()
 
 	ids, _ := filterCandidateIDs(group2model2channels[group][modelName], modelName, filters)
 	if len(ids) == 0 {
@@ -220,13 +219,22 @@ func cachedChannelCandidates(group string, modelName string, filters []dto.Chann
 			})
 		}
 	}
-	channels := make([]*Channel, 0, len(ids))
+	rawChannels := make([]*Channel, 0, len(ids))
 	for _, id := range ids {
 		channel, ok := channelsIDM[id]
 		if !ok {
+			channelSyncLock.RUnlock()
 			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", id)
 		}
-		channels = append(channels, channel)
+		rawChannels = append(rawChannels, channel)
+	}
+	channelSyncLock.RUnlock()
+
+	channels := make([]*Channel, 0, len(rawChannels))
+	for _, channel := range rawChannels {
+		if !IsChannelQuotaExhausted(channel) {
+			channels = append(channels, channel)
+		}
 	}
 	return &ChannelCandidates{channels: channels}, nil
 }
@@ -271,6 +279,9 @@ func dbChannelCandidates(group string, modelName string, filters []dto.ChannelFi
 	}
 
 	channels := lo.Filter(rows, func(channel *Channel, _ int) bool {
+		if IsChannelQuotaExhausted(channel) {
+			return false
+		}
 		ok, _ := ChannelSatisfiesFilters(channel, modelName, filters)
 		return ok
 	})

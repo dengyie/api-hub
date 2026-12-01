@@ -234,6 +234,28 @@ const channelTimeoutSchema = z
     message: `Timeout must be 0 (inherit) or between ${MIN_CHANNEL_TIMEOUT_MS} and ${MAX_CHANNEL_TIMEOUT_MS} milliseconds`,
   })
 
+const MAX_CHANNEL_QUOTA_USD = 1_000_000
+const MIN_CHANNEL_QUOTA_RESET_DAY = 1
+const MAX_CHANNEL_QUOTA_RESET_DAY = 28
+
+const channelQuotaUsdSchema = z
+  .number()
+  .finite()
+  .min(0)
+  .max(
+    MAX_CHANNEL_QUOTA_USD,
+    `Quota limit must be between 0 and ${MAX_CHANNEL_QUOTA_USD} USD`
+  )
+
+const channelQuotaResetDaySchema = z
+  .number()
+  .int()
+  .min(0)
+  .max(MAX_CHANNEL_QUOTA_RESET_DAY)
+  .refine((value) => value === 0 || value >= MIN_CHANNEL_QUOTA_RESET_DAY, {
+    message: `Reset day must be 0 (default day 1) or between ${MIN_CHANNEL_QUOTA_RESET_DAY} and ${MAX_CHANNEL_QUOTA_RESET_DAY}`,
+  })
+
 export const channelFormSchema = z
   .object({
     name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
@@ -304,6 +326,9 @@ export const channelFormSchema = z
     max_inflight: z.number().int().min(0).optional(),
     ttft_timeout_ms: channelTimeoutSchema.optional(),
     header_timeout_ms: channelTimeoutSchema.optional(),
+    max_quota_usd: channelQuotaUsdSchema.optional(),
+    monthly_quota_usd: channelQuotaUsdSchema.optional(),
+    quota_reset_day: channelQuotaResetDaySchema.optional(),
     pass_through_body_enabled: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
     client_fingerprint: z.enum(['auto', 'codex', 'claude', 'off']).optional(),
@@ -499,6 +524,9 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   max_inflight: undefined,
   ttft_timeout_ms: undefined,
   header_timeout_ms: undefined,
+  max_quota_usd: undefined,
+  monthly_quota_usd: undefined,
+  quota_reset_day: undefined,
   pass_through_body_enabled: false,
   responses_websocket_enabled: false,
   client_fingerprint: 'auto',
@@ -547,6 +575,9 @@ export function transformChannelToFormDefaults(
     max_inflight: undefined as number | undefined,
     ttft_timeout_ms: undefined as number | undefined,
     header_timeout_ms: undefined as number | undefined,
+    max_quota_usd: undefined as number | undefined,
+    monthly_quota_usd: undefined as number | undefined,
+    quota_reset_day: undefined as number | undefined,
     pass_through_body_enabled: false,
     responses_websocket_enabled: false,
     client_fingerprint: 'auto' as ClientFingerprintMode,
@@ -578,6 +609,9 @@ export function transformChannelToFormDefaults(
         max_inflight: maxInflight,
         ttft_timeout_ms: positiveOrUndefined(parsed.ttft_timeout_ms),
         header_timeout_ms: positiveOrUndefined(parsed.header_timeout_ms),
+        max_quota_usd: positiveOrUndefined(parsed.max_quota_usd),
+        monthly_quota_usd: positiveOrUndefined(parsed.monthly_quota_usd),
+        quota_reset_day: positiveOrUndefined(parsed.quota_reset_day),
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
@@ -756,6 +790,21 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     if (typeof value === 'number' && Number.isInteger(value) && value > 0) {
       settingObj[key] = value
     }
+  }
+
+  for (const key of ['max_quota_usd', 'monthly_quota_usd'] as const) {
+    const value = formData[key]
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      settingObj[key] = value
+    }
+  }
+
+  if (
+    typeof formData.quota_reset_day === 'number' &&
+    Number.isInteger(formData.quota_reset_day) &&
+    formData.quota_reset_day > 0
+  ) {
+    settingObj.quota_reset_day = formData.quota_reset_day
   }
 
   return JSON.stringify(settingObj)

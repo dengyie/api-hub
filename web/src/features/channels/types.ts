@@ -98,6 +98,12 @@ export interface ChannelSettings {
   ttft_timeout_ms?: number
   /** 上游响应头等待超时（毫秒）。0/未配置 = 继承 YAML。 */
   header_timeout_ms?: number
+  /** 单渠道累计总额度硬上限（美元）。0/未配置 = 不限制。 */
+  max_quota_usd?: number
+  /** 单渠道月度周期额度硬上限（美元）。0/未配置 = 不限制。 */
+  monthly_quota_usd?: number
+  /** 月度额度重置日（UTC 1~28）。0/未配置 = 默认每月 1 日。 */
+  quota_reset_day?: number
 }
 
 export interface ChannelOtherSettings {
