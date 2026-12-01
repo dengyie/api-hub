@@ -610,20 +610,13 @@ func guardNonStreamUpstreamBody(c *gin.Context, body []byte, format string) ([]b
 	return restored, nil
 }
 
-// upstreamAntiProbeSentinelIDMarkers 是已实证的上游反滥用哨兵 id 标记（免费池对探针
-// 返回 200 + 固定文案的伪正常回复）：freeipblk = IP 级临时限制，freeblock = 客户端
-// 指纹级拦截。id 是精确判别式，正文标记仅在小额 usage 时兜底防漏。
-const (
-	upstreamSentinelIDMarkerIP  = "freeipblk"
-	upstreamSentinelIDMarkerKey = "freeblock"
-	upstreamSentinelContentMark = "已被临时限制访问"
-)
-
+// 哨兵判别式的标记常量统一放在 relay/helper：流式扫描器（扣留/可见性判定）
+// 与非流式 handler（哨兵终止）必须看同一份证据，各抄一份字面量必然漂移。
 func upstreamAntiProbeSentinelText(resp *dto.OpenAITextResponse) string {
 	if resp == nil {
 		return ""
 	}
-	if strings.Contains(resp.Id, upstreamSentinelIDMarkerIP) || strings.Contains(resp.Id, upstreamSentinelIDMarkerKey) {
+	if strings.Contains(resp.Id, helper.UpstreamSentinelIDMarkerIP) || strings.Contains(resp.Id, helper.UpstreamSentinelIDMarkerKey) {
 		for _, choice := range resp.Choices {
 			if content := choice.Message.StringContent(); content != "" {
 				return content
@@ -637,7 +630,7 @@ func upstreamAntiProbeSentinelText(resp *dto.OpenAITextResponse) string {
 		return ""
 	}
 	for _, choice := range resp.Choices {
-		if strings.Contains(choice.Message.StringContent(), upstreamSentinelContentMark) {
+		if strings.Contains(choice.Message.StringContent(), helper.UpstreamSentinelContentMark) {
 			return choice.Message.StringContent()
 		}
 	}
@@ -652,7 +645,7 @@ func streamSentinelText(data string) string {
 	if err := common.UnmarshalJsonStr(data, &chunk); err != nil {
 		return ""
 	}
-	if strings.Contains(chunk.Id, upstreamSentinelIDMarkerIP) || strings.Contains(chunk.Id, upstreamSentinelIDMarkerKey) {
+	if strings.Contains(chunk.Id, helper.UpstreamSentinelIDMarkerIP) || strings.Contains(chunk.Id, helper.UpstreamSentinelIDMarkerKey) {
 		for _, choice := range chunk.Choices {
 			if choice.Delta.Content != nil && *choice.Delta.Content != "" {
 				return *choice.Delta.Content
@@ -680,7 +673,7 @@ func responsesAntiProbeSentinelText(resp *dto.OpenAIResponsesResponse) string {
 		}
 		return ""
 	}
-	if strings.Contains(resp.ID, upstreamSentinelIDMarkerIP) || strings.Contains(resp.ID, upstreamSentinelIDMarkerKey) {
+	if strings.Contains(resp.ID, helper.UpstreamSentinelIDMarkerIP) || strings.Contains(resp.ID, helper.UpstreamSentinelIDMarkerKey) {
 		if content := contentOf(); content != "" {
 			return content
 		}
@@ -689,7 +682,7 @@ func responsesAntiProbeSentinelText(resp *dto.OpenAIResponsesResponse) string {
 	if resp.Usage == nil || resp.Usage.TotalTokens == 0 || resp.Usage.TotalTokens > 2 {
 		return ""
 	}
-	if content := contentOf(); strings.Contains(content, upstreamSentinelContentMark) {
+	if content := contentOf(); strings.Contains(content, helper.UpstreamSentinelContentMark) {
 		return content
 	}
 	return ""

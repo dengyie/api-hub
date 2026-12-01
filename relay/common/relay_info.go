@@ -175,6 +175,10 @@ type RelayInfo struct {
 	// response_committed 判据会把「只发了结构帧就断流」误判成不可换渠道，客户端
 	// 最终收到 502 断流。这个计数器只累计携带 content/reasoning/tool_calls/
 	// finish_reason 等可见载荷的帧，作为「已经交付、不能再换渠道」的唯一依据。
+	//
+	// 语义是「首个可见内容的字节数」而非整条流的总和：提交不可逆，一旦非零，
+	// 后续帧不再分类（所有判据都只看零/非零），避免在已提交的长流上逐帧做
+	// 整帧字符串/JSON 扫描。诊断日志请按「提交时可见字节」理解这个值。
 	ReceivedVisibleContentBytes int
 	FinalPreConsumedQuota       int // 最终预消耗的配额
 	// ForcePreConsume 为 true 时禁用 BillingSession 的信任额度旁路，

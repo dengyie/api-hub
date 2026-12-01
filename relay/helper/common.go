@@ -358,6 +358,49 @@ func IsEmptyStreamFrame(data string) bool {
 	return false
 }
 
+// UpstreamSentinelIDMarkerIP / UpstreamSentinelIDMarkerKey 是已实证的上游反滥用
+// 哨兵 id 标记（免费池对探针返回 200 + 固定文案的伪正常回复）：freeipblk = IP 级
+// 临时限制，freeblock = 客户端指纹级拦截。上游反滥用哨兵与上游错误帧同理——它是
+// 一次注定失败的尝试，绝不能作为可见内容下发（提交 200 后换渠道对客户端不可见）。
+// 帧分类（可见性/扣留）与 relay/channel/openai 的哨兵终止共用这三个常量，
+// 两处各抄一份字面量必然漂移。
+const (
+	UpstreamSentinelIDMarkerIP  = "freeipblk"
+	UpstreamSentinelIDMarkerKey = "freeblock"
+	UpstreamSentinelContentMark = "已被临时限制访问"
+)
+
+// sentinelFrameIDHit 判断数据帧顶层 id 是否命中哨兵标记。只信 id 精确标记：
+// 正文匹配误伤面太大（模型输出讨论网络限制的正常内容会被误杀）。
+//
+// 先用子串预筛再解 JSON：哨兵帧在总流量里是噪声级，若每帧都解一遍 id，
+// 已提交长流（推理回显、图片 base64）会白白付一次 JSON 解析。
+func sentinelFrameIDHit(data string) bool {
+	if !strings.Contains(data, UpstreamSentinelIDMarkerIP) &&
+		!strings.Contains(data, UpstreamSentinelIDMarkerKey) {
+		return false
+	}
+	var probe struct {
+		ID string `json:"id"`
+	}
+	if err := common.UnmarshalJsonStr(data, &probe); err != nil {
+		return false
+	}
+	return strings.Contains(probe.ID, UpstreamSentinelIDMarkerIP) ||
+		strings.Contains(probe.ID, UpstreamSentinelIDMarkerKey)
+}
+
+// IsSentinelFrame 判断一帧 SSE data 是否为上游反滥用哨兵帧（id 含 freeipblk/
+// freeblock）。命中帧携带的「拦截文案」不是答案：扣留判定把它当可扣留、可见性
+// 判定把它当不可见，数据 handler 收到后负责终止流走换渠道重试。
+func IsSentinelFrame(data string) bool {
+	trimmed := strings.TrimSpace(data)
+	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		return false
+	}
+	return sentinelFrameIDHit(trimmed)
+}
+
 // FrameCarriesVisibleContent reports whether an SSE data frame carries payload
 // the downstream user can actually see: assistant text, reasoning, tool calls,
 // refusal/audio, or a finish marker. Structural frames — role-only deltas,
@@ -384,6 +427,12 @@ func FrameCarriesVisibleContent(data string) bool {
 	// Error chunks carry a failure, not an answer; the handler turns them into
 	// the attempt error instead of forwarding them downstream.
 	if strings.Contains(trimmed, `"error"`) {
+		return false
+	}
+
+	// 哨兵帧带「拦截文案」形态与普通 content delta 相同，但它是一次注定失败的
+	// 尝试的失败证据，不是答案；判可见会让扣留提前放行提交 200。
+	if sentinelFrameIDHit(trimmed) {
 		return false
 	}
 
@@ -465,12 +514,19 @@ func FrameCarriesVisibleContent(data string) bool {
 // 里，stop 要等它返回才会关闭；只有客户端请求上下文能在客户端真的断开（写阻塞
 // 最常见的成因）时立刻解开等待，不必耗满写超时。
 func deliverFrameWithin(streamDone <-chan struct{}, stop <-chan bool, clientDone <-chan struct{}, out chan<- string, frame string, timeout time.Duration) bool {
-	var timeoutC <-chan time.Time
+	var deadlineC <-chan time.Time
 	if timeout > 0 {
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
-		timeoutC = timer.C
+		deadlineC = timer.C
 	}
+	return deliverFrameWithinDeadline(streamDone, stop, clientDone, out, frame, deadlineC)
+}
+
+// deliverFrameWithinDeadline 与 deliverFrameWithin 判定相同，但上界由调用方提供
+// 的定时器通道决定（nil 表示不设上界）。批量放行扣留前缀时整段共用一个 timer，
+// 避免每帧一次 time.NewTimer 分配——256 帧上限放行曾是 256 次定时器分配。
+func deliverFrameWithinDeadline(streamDone <-chan struct{}, stop <-chan bool, clientDone <-chan struct{}, out chan<- string, frame string, deadlineC <-chan time.Time) bool {
 	select {
 	case out <- frame:
 		return true
@@ -480,7 +536,7 @@ func deliverFrameWithin(streamDone <-chan struct{}, stop <-chan bool, clientDone
 		return false
 	case <-clientDone:
 		return false
-	case <-timeoutC:
+	case <-deadlineC:
 		return false
 	}
 }
@@ -557,6 +613,12 @@ func FrameIsHoldablePrefix(data string) bool {
 		return false
 	}
 	if frameIsUpstreamError(trimmed) {
+		return true
+	}
+
+	// 哨兵帧必须扣留：它是注定失败的尝试（上游指纹风控伪 200），放行即提交 200，
+	// 换渠道重试对客户端不可见。数据 handler 检测到哨兵会终止流走换渠道。
+	if sentinelFrameIDHit(trimmed) {
 		return true
 	}
 

@@ -386,14 +386,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	dataChan := make(chan string, 10)
 
-	// deliverOne 把一帧交给下游写入协程；false 表示流已被停止、客户端已断开或
+	// deliver 把一帧交给下游写入协程；false 表示流已被停止、客户端已断开或
 	// 本次投递的等待时间用尽，调用方必须立即退出扫描循环。
-	deliverOne := func(frame string, timeout time.Duration) bool {
-		return deliverFrameWithin(ctx.Done(), stopChan, c.Request.Context().Done(), dataChan, frame, timeout)
-	}
-
 	deliver := func(frame string) bool {
-		return deliverOne(frame, 0)
+		return deliverFrameWithin(ctx.Done(), stopChan, c.Request.Context().Done(), dataChan, frame, 0)
 	}
 
 	// flushHeldPrefixLocked 按原序放行扣留的结构帧前缀。调用方必须持有 holdMu：
@@ -409,17 +405,20 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			holdingPrefix = false
 			return true
 		}
-		deadline := time.Now().Add(heldPrefixFlushTimeout)
+		// 整段放行共用一个定时器。此前每帧各建一个 time.Timer，达到 256 帧上限
+		// 放行时会瞬时分配 256 个定时器；而 heldPrefixFlushTimeout 本来就只约束
+		// 整段耗时，共用一个 timer 语义不变、分配归零。
+		flushTimer := time.NewTimer(heldPrefixFlushTimeout)
+		defer flushTimer.Stop()
 		ok := true
 		for _, frame := range heldPrefix {
-			remaining := time.Until(deadline)
-			if remaining <= 0 || !deliverOne(frame, remaining) {
+			if !deliverFrameWithinDeadline(ctx.Done(), stopChan, c.Request.Context().Done(), dataChan, frame, flushTimer.C) {
 				ok = false
 				break
 			}
-			if FrameCarriesVisibleContent(frame) {
-				info.ReceivedVisibleContentBytes += len(frame)
-			}
+			// 进入 heldPrefix 的前提是 FrameIsHoldablePrefix 为真，而「可扣留 ⇒
+			// 不可见」是结构性不变量（TestFrameHoldablePrefixImpliesNoVisibleContent
+			// 锁定），所以这里不再重复做整帧分类：这些帧的可见字节贡献恒为 0。
 		}
 		heldPrefix, heldPrefixBytes = nil, 0
 		holdingPrefix = false
@@ -440,10 +439,39 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		holdMu.Lock()
 		defer holdMu.Unlock()
 
+		// 上游反滥用哨兵帧（id 含 freeipblk/freeblock 的指纹风控伪 200）：拦截
+		// 文案不是答案，是注定失败的尝试。它带 content、形态与普通 delta 一致，
+		// 若不在此拦截会被判「可交付」→ 放行扣留前缀提交 HTTP 200 → writer 已写
+		// → 数据 handler 的哨兵检测（Written 门槛）永远不再触发 → 文案透传客户端。
+		// 因此在可见内容仍为零（连接未提交、可透明换渠道）时扣留并记为失败证据，
+		// 到期放行/收尾放行都会因 heldErrFrame 拒绝，最终按 upstream_error_frame
+		// 同款路径换渠道重试。已交付可见内容后不再拦（重试窗口已关闭，与既有
+		// Written 门槛语义一致）。
+		if info.ReceivedVisibleContentBytes == 0 && IsSentinelFrame(data) {
+			if heldErrFrame == "" {
+				heldErrFrame = common.LocalLogPreview(data)
+				logger.LogWarn(c, "upstream anti-probe sentinel detected in stream, withholding: %s", heldErrFrame)
+			}
+			if holdingPrefix {
+				if heldPrefix == nil {
+					heldPrefix = make([]string, 0, 4)
+				}
+				heldPrefix = append(heldPrefix, data)
+				heldPrefixBytes += len(data)
+			}
+			return true
+		}
+
 		if holdingPrefix {
 			if FrameIsHoldablePrefix(data) {
 				if heldErrFrame == "" && frameIsUpstreamError(data) {
 					heldErrFrame = common.LocalLogPreview(data)
+				}
+				if heldPrefix == nil {
+					// 懒分配：首帧就是可见内容的流（多数）从未扣留，不该为这 4 个
+					// 槽位付代价；一旦开始扣留，按典型前缀长度（role + 状态帧）一次给足，
+					// 避免 append 反复扩容。
+					heldPrefix = make([]string, 0, 4)
 				}
 				heldPrefix = append(heldPrefix, data)
 				heldPrefixBytes += len(data)
@@ -470,7 +498,12 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		// 计数；「可扣留 ⇒ 不可见」由 common 里共用的字段清单保证（曾经 Claude
 		// 的 message_delta 同时被判为可扣留与可见，提前计入可见字节数，让下游
 		// 误判「已交付内容」，既阻断透明重试，也让零交付断流无法清掉会话绑定）。
-		if FrameCarriesVisibleContent(data) {
+		// 提交不可逆：一旦首个可见内容落地，后续每帧的分类结果都不再影响任何判定
+		// （response_committed、零交付清亲和性都只看零/非零）。因此提交后跳过整帧
+		// 分类——长流和大帧（图片 base64、推理回显）不必在已提交后逐帧反复做字符串
+		// /JSON 扫描。计数值由此是「首个可见内容的字节数」，不是整条流的可见字节
+		// 总和；诊断日志按此口径标注。
+		if info.ReceivedVisibleContentBytes == 0 && FrameCarriesVisibleContent(data) {
 			info.ReceivedVisibleContentBytes += len(data)
 		}
 		return deliver(data)
@@ -722,11 +755,18 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		// 上游在出正文前就明确报错（错误帧被扣留、未下发给客户端）：按渠道
 		// 传输故障归因，保留上游报错原文，熔断与排障都按真实原因走。
 		if heldErrFrame != "" {
+			// 哨兵帧单独归因：风控伪 200（拦截文案）与真实上游错误帧的排障口径
+			// 不同——前者是渠道指纹被识别，后者是渠道真故障。两者都走换渠道。
+			sentinelReason := "upstream_error_frame"
+			if strings.Contains(heldErrFrame, UpstreamSentinelIDMarkerIP) ||
+				strings.Contains(heldErrFrame, UpstreamSentinelIDMarkerKey) {
+				sentinelReason = "upstream_sentinel_frame"
+			}
 			logger.LogError(c, fmt.Sprintf("空流：渠道 #%d 首个可见内容前收到上游错误帧（%s），未下发任何内容，触发换渠道重试",
 				channelID, heldErrFrame))
 			return &loadbalancer.StreamBrokenError{
 				ChannelID: channelID,
-				Reason:    "upstream_error_frame",
+				Reason:    sentinelReason,
 				Err:       errors.New(heldErrFrame),
 			}
 		}
@@ -772,11 +812,33 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				channelID, heldErrFrame))
 			return &loadbalancer.StreamBrokenError{ChannelID: channelID, Reason: "upstream_error_frame", Err: errors.New(heldErrFrame)}
 		}
-		logger.LogError(c, fmt.Sprintf("流中断：渠道 #%d 传输异常中断（%s, 收到块=%d, 下发块=%d, 字节=%d），触发换渠道重试并熔断",
-			channelID, endReason, info.ReceivedResponseCount, deliveredFrames.Load(), info.ReceivedContentBytes))
+		// 已交付可见内容时 controller 的 response_committed 闸门必然 Stop，不会
+		// 换渠道；日志必须如实分叉，否则排障会把「内容已出、连接中途断」误读成
+		// 「重试过了仍然失败」，在事故复盘里制造一条不存在的重试记录。
+		if streamBreakCanRetry(info) {
+			logger.LogError(c, fmt.Sprintf("流中断：渠道 #%d 传输异常中断（%s, 收到块=%d, 下发块=%d, 字节=%d），未交付可见内容，触发换渠道重试并熔断",
+				channelID, endReason, info.ReceivedResponseCount, deliveredFrames.Load(), info.ReceivedContentBytes))
+		} else {
+			logger.LogError(c, fmt.Sprintf("流中断：渠道 #%d 传输异常中断（%s, 收到块=%d, 下发块=%d, 字节=%d, 提交时可见字节=%d），已向客户端交付可见内容，不可透明重试，按截断收尾并熔断",
+				channelID, endReason, info.ReceivedResponseCount, deliveredFrames.Load(), info.ReceivedContentBytes, info.ReceivedVisibleContentBytes))
+		}
 		return &loadbalancer.StreamBrokenError{ChannelID: channelID, Reason: endReason, Err: endErr}
 	}
 	return nil
+}
+
+// streamBreakCanRetry 报告一次断流收尾还能不能在同一连接上换渠道。
+//
+// 判据必须与 service.isStreamContentCommitted（即 DecideRelayRetry 的
+// response_committed 闸门）同源：客户端是否已收到**可见**内容。结构帧
+// （role-only delta、message_start、usage 记账帧）虽然写给了客户端，但不算
+// 内容，闸门仍允许换渠道；一旦有可见内容落地，controller 必然 Stop。
+// 日志用这个判据分叉，才不会许诺一个 controller 不会执行的重试。
+func streamBreakCanRetry(info *relaycommon.RelayInfo) bool {
+	if info == nil {
+		return true
+	}
+	return info.ReceivedVisibleContentBytes == 0
 }
 
 // shouldFlushHeldPrefix 判断扫描器收尾时是否把扣留的结构帧前缀按原序放行。

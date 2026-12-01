@@ -32,7 +32,7 @@ func init() {
 	}
 }
 
-func setupStreamTest(t *testing.T, body io.Reader) (*gin.Context, *http.Response, *relaycommon.RelayInfo) {
+func setupStreamTest(t testing.TB, body io.Reader) (*gin.Context, *http.Response, *relaycommon.RelayInfo) {
 	t.Helper()
 
 	recorder := httptest.NewRecorder()
@@ -1611,6 +1611,56 @@ func TestStreamScannerHandler_FinishWithUsageFrameFlushesAndCountsVisible(t *tes
 		"带 finish_reason 的收尾帧属于已交付内容")
 }
 
+// 断流日志的分叉判据必须与 service.isStreamContentCommitted 同源，否则日志会
+// 声称「触发换渠道重试」而 controller 实际在 response_committed 闸门停下，
+// 排障时凭空多出一条不存在的重试记录。这里锁住零/非零口径。
+func TestStreamBreakCanRetryMatchesCommitGate(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, streamBreakCanRetry(nil), "缺少 info 时按可重试处理，与零门限一致")
+	info := &relaycommon.RelayInfo{}
+	assert.True(t, streamBreakCanRetry(info), "未交付可见内容：可换渠道")
+	info.ReceivedVisibleContentBytes = 1
+	assert.False(t, streamBreakCanRetry(info), "已交付可见内容：不可透明重试")
+}
+
+// 提交不可逆：首个可见内容落地后，后续帧的分类结果不再影响任何判定
+// （response_committed、零交付清亲和性都只看零/非零），扫描器因此跳过整帧分类。
+// 计数值随之固定为「首个可见内容的字节数」，不是整条流可见字节的总和。
+// 所有消费方都按零/非零使用它；谁要改成求总和，等于改提交闸门口径，必须显式确认。
+func TestStreamScannerHandler_VisibleBytesCountFirstVisibleFrameOnly(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	firstFrame := `{"id":"c1","choices":[{"index":0,"delta":{"content":"hello"}}]}`
+	secondFrame := `{"id":"c1","choices":[{"index":0,"delta":{"content":" world, a longer chunk than the first one"}}]}`
+	thirdFrame := `{"id":"c1","choices":[{"index":0,"delta":{"content":"!"}}]}`
+	body := "data: " + roleFrame + "\n" +
+		"data: " + firstFrame + "\n" +
+		"data: " + secondFrame + "\n" +
+		"data: " + thirdFrame + "\n" +
+		"data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+
+	var mu sync.Mutex
+	var got []string
+	require.NoError(t, StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	}))
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{roleFrame, firstFrame, secondFrame, thirdFrame}, got,
+		"跳过的只是分类，帧本身必须照常下发")
+	assert.Equal(t, len(roleFrame)+len(firstFrame)+len(secondFrame)+len(thirdFrame),
+		info.ReceivedContentBytes, "总字节数仍按全量统计")
+	assert.Equal(t, len(firstFrame), info.ReceivedVisibleContentBytes,
+		"提交后不再累计：计数值是首个可见内容的字节数")
+}
+
 // 投递等待的三个中止条件：写入协程退出（stop）、流取消（streamDone）、
 // 客户端断开（clientDone），以及等待超时。缺了 clientDone，慢客户端写阻塞时
 // 只有写超时能解开等待；缺了超时上界，病态读速能把 scanner 协程钉住数十分钟。
@@ -1657,6 +1707,42 @@ func TestDeliverFrameWithinAborts(t *testing.T) {
 		assert.True(t, deliverFrameWithin(nil, make(chan bool), make(chan struct{}), out, "frame", 0))
 		assert.Equal(t, "frame", <-out)
 	})
+
+	// 批量放行扣留前缀时整段共用一个定时器，走 deadline 通道版本；
+	// 上界语义必须与逐帧建 timer 的旧路径一致。
+	t.Run("shared batch deadline reached", func(t *testing.T) {
+		t.Parallel()
+		timer := time.NewTimer(30 * time.Millisecond)
+		defer timer.Stop()
+		start := time.Now()
+		assert.False(t, deliverFrameWithinDeadline(nil, make(chan bool), make(chan struct{}), full, "frame", timer.C))
+		elapsed := time.Since(start)
+		assert.GreaterOrEqual(t, elapsed, 25*time.Millisecond)
+		assert.Less(t, elapsed, time.Second)
+	})
+
+	t.Run("shared batch deadline nil means unbounded", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan string, 1)
+		assert.True(t, deliverFrameWithinDeadline(nil, make(chan bool), make(chan struct{}), out, "frame", nil))
+		assert.Equal(t, "frame", <-out)
+	})
+}
+
+// 已提交的长流是转发热路径：每帧扫描、事件解析、投递。首个可见内容之前的
+// 分类在这里没有意义（提交不可逆），跳过它是这条路径上唯一的 CPU 优化点；
+// 同时锁定每帧分配量，防止重新引入逐帧 time.Timer 之类的热点分配。
+func BenchmarkStreamScannerHandler_CommittedStream(b *testing.B) {
+	body := buildSSEBody(256)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c, resp, info := setupStreamTest(b, strings.NewReader(body))
+		if err := StreamScannerHandler(c, resp, info, func(string, *StreamResult) {}); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 // 生命周期事件的语义判定：Responses 的 response.created / response.in_progress
@@ -1721,4 +1807,132 @@ func TestFrameClassification_LifecycleEvents(t *testing.T) {
 			}
 		})
 	}
+}
+
+// 哨兵帧拦截（2026-12-02 缺口修复）：上游指纹风控伪 200 的哨兵帧带 content，
+// 修复前会被判「可交付」→ 放行扣留前缀提交 200 → 文案透传客户端。修复后
+// 哨兵帧与错误帧同权扣留：role 前缀 + 哨兵帧都不下发，收尾按
+// upstream_sentinel_frame 归因换渠道，连接全程未提交。
+func TestStreamScannerHandler_HoldsStructuralPrefix_SentinelFrameNotCommitted(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	sentinelFrame := `{"id":"chatcmpl-freeblock000000000000000","object":"chat.completion.chunk","model":"gpt-5.6-luna","choices":[{"index":0,"delta":{"role":"assistant","content":"本站仅限主流 Coding 客户端/CLI 使用，支持：Codex、[CC]、OpenCode、Magpie、[DSH]、ZCode、Pi、Oh My Pi。当前客户端不支持。"}}]}`
+	body := "data: " + roleFrame + "\n" + "data: " + sentinelFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	var brokenErr *loadbalancer.StreamBrokenError
+	require.ErrorAs(t, err, &brokenErr)
+	assert.Equal(t, "upstream_sentinel_frame", brokenErr.Reason)
+	assert.Contains(t, brokenErr.Error(), "本站仅限主流 Coding 客户端", "错误须保留上游哨兵原文供排障")
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, got, "哨兵帧与结构前缀都不得下发给客户端")
+	assert.False(t, c.Writer.Written(), "哨兵拦截不得提交 HTTP 200，否则换渠道对客户端不可见")
+	assert.Zero(t, info.ReceivedVisibleContentBytes, "拦截文案不得计入可见内容")
+}
+
+// 哨兵帧单独出现（前面没有任何结构帧）同样必须拦截：这是免费池直打探针的形态。
+func TestStreamScannerHandler_HoldsStructuralPrefix_SentinelFirstFrameNotCommitted(t *testing.T) {
+	t.Parallel()
+
+	sentinelFrame := `{"id":"chatcmpl-freeipblk000000000000000","object":"chat.completion.chunk","model":"deepseek-v4.1-flash-1017","choices":[{"index":0,"delta":{"content":"当前网络的请求存在异常，已被临时限制访问，请稍后再试。"}}]}`
+	body := "data: " + sentinelFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	var brokenErr *loadbalancer.StreamBrokenError
+	require.ErrorAs(t, err, &brokenErr)
+	assert.Equal(t, "upstream_sentinel_frame", brokenErr.Reason)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, got)
+	assert.False(t, c.Writer.Written())
+}
+
+// 判别式只信顶层 id：哨兵标记出现在正文或嵌套对象里不得误伤。
+func TestIsSentinelFrameDiscriminators(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, IsSentinelFrame(`{"id":"chatcmpl-freeblock000","choices":[{"delta":{"content":"x"}}]}`))
+	assert.True(t, IsSentinelFrame(`{"id":"resp_freeipblk000","output":[]}`))
+	assert.False(t, IsSentinelFrame(`{"id":"chatcmpl-normal","choices":[{"delta":{"content":"freeblock000 字样讨论"}}]}`))
+	assert.False(t, IsSentinelFrame(`{"id":"chatcmpl-normal","choices":[{"index":0,"delta":{"role":"assistant"}}]}`))
+	assert.False(t, IsSentinelFrame(`{"error":{"message":"freeblock000"},"id":"resp_x"}`))
+	assert.False(t, IsSentinelFrame("not json"))
+	assert.False(t, IsSentinelFrame(`[DONE]`))
+}
+
+// 哨兵帧命中「可扣留 ⇒ 不可见」不变量：可扣留（注定失败的尝试）且不可见（不是答案）。
+func TestSentinelFrameHoldableAndNotVisible(t *testing.T) {
+	t.Parallel()
+
+	sentinel := `{"id":"chatcmpl-freeblock000","object":"chat.completion.chunk","model":"m1","choices":[{"index":0,"delta":{"content":"本站仅限主流 Coding 客户端/CLI 使用"}}]}`
+	assert.True(t, FrameIsHoldablePrefix(sentinel), "哨兵帧必须可扣留")
+	assert.False(t, FrameCarriesVisibleContent(sentinel), "拦截文案不是可见内容")
+}
+
+// 跨过扣留上界时哨兵帧不得被定时器放行：到期放行的 heldErrFrame 拒绝同样覆盖哨兵。
+func TestStreamScannerHandler_HoldsStructuralPrefix_ExpireDoesNotCommitSentinel(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	sentinelFrame := `{"id":"chatcmpl-freeblock000","choices":[{"index":0,"delta":{"content":"本站仅限主流 Coding 客户端/CLI 使用"}}]}`
+	pr, pw := io.Pipe()
+	c, resp, info := setupStreamTest(t, pr)
+
+	var mu sync.Mutex
+	var got []string
+	done := make(chan error, 1)
+	go func() {
+		done <- StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+			mu.Lock()
+			got = append(got, data)
+			mu.Unlock()
+		})
+	}()
+
+	_, err := pw.Write([]byte("data: " + roleFrame + "\n" + "data: " + sentinelFrame + "\n"))
+	require.NoError(t, err)
+
+	// 跨过扣留上界：哨兵帧在场时定时器不得放行任何一帧。
+	time.Sleep(holdPrefixTimeout + 800*time.Millisecond)
+	mu.Lock()
+	assert.Empty(t, got, "含哨兵帧的前缀不得因超时而提交")
+	mu.Unlock()
+	assert.False(t, c.Writer.Written())
+
+	_, err = pw.Write([]byte("data: [DONE]\n"))
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+
+	select {
+	case err := <-done:
+		var brokenErr *loadbalancer.StreamBrokenError
+		require.ErrorAs(t, err, &brokenErr)
+		assert.Equal(t, "upstream_sentinel_frame", brokenErr.Reason)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream to finish")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, got, "哨兵帧与前缀都不得下发给客户端")
 }
