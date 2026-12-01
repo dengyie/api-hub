@@ -1273,3 +1273,156 @@ func TestStreamScannerHandler_MediaRelayDoesNotHoldErrorFrame(t *testing.T) {
 	defer mu.Unlock()
 	assert.Equal(t, []string{errFrame}, got, "媒体中继的内联错误帧必须原样下发")
 }
+
+// 扣留必须有时间上界：上游发了结构帧后长时间不出正文时，到点要按原序放行并
+// 提交响应。否则扣留期内响应头不提交、ping 也不启动，客户端在首个正文字节前
+// 完全静默，客户端侧首字/空闲超时一旦触发就是 ClientAbort（不重试、不换渠道，
+// 与本修复要消灭的症状同形）。
+func TestStreamScannerHandler_HoldsStructuralPrefix_ExpireFlushesAndCommits(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	pr, pw := io.Pipe()
+	c, resp, info := setupStreamTest(t, pr)
+
+	var mu sync.Mutex
+	var got []string
+	done := make(chan error, 1)
+	go func() {
+		done <- StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+			mu.Lock()
+			got = append(got, data)
+			mu.Unlock()
+		})
+	}()
+
+	_, err := pw.Write([]byte("data: " + roleFrame + "\n"))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == 1
+	}, holdPrefixTimeout+3*time.Second, 20*time.Millisecond,
+		"扣留超时后结构前缀必须放行，客户端不能在上游静默期一直收不到字节")
+
+	_, err = pw.Write([]byte("data: [DONE]\n"))
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream to finish")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{roleFrame}, got)
+	assert.Zero(t, info.ReceivedVisibleContentBytes, "role 帧不是可见内容")
+}
+
+// 超时放行不能把注定失败的尝试提交出去：前缀里已经有上游错误帧时，到点也
+// 必须继续扣留，等收尾按渠道故障归因并换渠道——提交 200 会让换渠道对客户端不可见。
+func TestStreamScannerHandler_HoldsStructuralPrefix_ExpireDoesNotCommitErrorFrame(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	errFrame := `{"error":{"message":"Mistral Vibe (Auto): Too many live Vibe ACP sessions"}}`
+	pr, pw := io.Pipe()
+	c, resp, info := setupStreamTest(t, pr)
+
+	var mu sync.Mutex
+	var got []string
+	done := make(chan error, 1)
+	go func() {
+		done <- StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+			mu.Lock()
+			got = append(got, data)
+			mu.Unlock()
+		})
+	}()
+
+	_, err := pw.Write([]byte("data: " + roleFrame + "\n" + "data: " + errFrame + "\n"))
+	require.NoError(t, err)
+
+	// 跨过扣留上界：错误帧在场时定时器不得放行任何一帧。
+	time.Sleep(holdPrefixTimeout + 800*time.Millisecond)
+	mu.Lock()
+	assert.Empty(t, got, "含上游错误帧的前缀不得因超时而提交")
+	mu.Unlock()
+	assert.False(t, c.Writer.Written())
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+
+	_, err = pw.Write([]byte("data: [DONE]\n"))
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+
+	select {
+	case err := <-done:
+		var brokenErr *loadbalancer.StreamBrokenError
+		require.ErrorAs(t, err, &brokenErr)
+		assert.Equal(t, "upstream_error_frame", brokenErr.Reason)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream to finish")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, got, "错误帧与前缀都不得下发给客户端")
+}
+
+// usage-only + [DONE]：上游合法地回了一条只有记账信息、没有正文的流。
+// 收尾必须放行 usage 帧（计费依据），且它不得被计成可见内容。
+func TestStreamScannerHandler_HoldsStructuralPrefix_UsageOnlyFlushedOnCleanEnd(t *testing.T) {
+	t.Parallel()
+
+	usageFrame := `{"id":"c1","usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}`
+	body := "data: " + usageFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{usageFrame}, got, "usage 帧是合法空回复的记账依据，收尾必须放行")
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+}
+
+// Claude 的 message_delta 带 stop_reason 时 FrameCarriesVisibleContent 会判为
+// 「可见」（delta 非空），但它同样被扣留。被扣留的帧从未下发，绝不能计入
+// ReceivedVisibleContentBytes：否则下游误判「已交付内容」，既阻断透明重试，
+// 也让零交付断流无法清掉会话绑定。
+func TestStreamScannerHandler_HoldsStructuralPrefix_HeldFramesNotCountedVisible(t *testing.T) {
+	t.Parallel()
+
+	startFrame := `{"type":"message_start","message":{"id":"m1","role":"assistant","content":[]}}`
+	deltaFrame := `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}`
+	body := "data: " + startFrame + "\n" + "data: " + deltaFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{startFrame, deltaFrame}, got)
+	assert.Zero(t, info.ReceivedVisibleContentBytes,
+		"被扣留的结构帧不得计入可见内容字节数")
+}
