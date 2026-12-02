@@ -194,6 +194,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		heldErrFrame         string
 		holdStructuralPrefix = shouldHoldStructuralPrefix(info)
 		holdingPrefix        = holdStructuralPrefix
+		prefixExpired        bool
 		deliveredFrames      atomic.Int64
 	)
 
@@ -250,7 +251,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		if !failed && info.StreamStatus.IsNormalEnd() && deliveredFrames.Load() == 0 {
 			failed = true
 		}
-		if !failed && holdStructuralPrefix && info.ReceivedVisibleContentBytes == 0 && heldErrFrame != "" {
+		if !failed && holdStructuralPrefix && (deliveredFrames.Load() == 0 || prefixExpired) && info.ReceivedVisibleContentBytes == 0 && heldErrFrame != "" {
 			failed = true
 		}
 		lbHandle.End(lbTTFTSlow.Load(), failed)
@@ -451,7 +452,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		// 到期放行/收尾放行都会因 heldErrFrame 拒绝，最终按 upstream_error_frame
 		// 同款路径换渠道重试。已交付可见内容后不再拦（重试窗口已关闭，与既有
 		// Written 门槛语义一致）。
-		if holdStructuralPrefix && info.ReceivedVisibleContentBytes == 0 && IsSentinelFrame(data) {
+		if holdStructuralPrefix && (holdingPrefix || prefixExpired) && info.ReceivedVisibleContentBytes == 0 && IsSentinelFrame(data) {
 			if heldErrFrame == "" {
 				heldErrFrame = common.LocalLogPreview(data)
 				logger.LogWarn(c, "upstream anti-probe sentinel detected in stream, withholding: %s", heldErrFrame)
@@ -486,6 +487,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				// 不能为了一次可能的换渠道而把内存和延迟无上界地拖住。
 				logger.LogWarn(c, fmt.Sprintf("结构帧前缀超过上限（frames=%d, bytes=%d）仍无可见内容，放行并提交响应",
 					len(heldPrefix), heldPrefixBytes))
+				prefixExpired = true
 				// 当前帧已经追加进 heldPrefix，放行即包含它，不能再单独交付一次。
 				return flushHeldPrefixLocked()
 			}
@@ -494,18 +496,22 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			if !flushHeldPrefixLocked() {
 				return false
 			}
-		}
-		// 防线补充：holdPrefixTimeout (2s) 到期放行结构帧前缀后，holdingPrefix 已为 false，
-		// 但此时可能仍未向客户端交付任何可见正文（如 DeepSeek 长上下文 prefill 耗时 >2s，
-		// 到第 10~40s 上游才吐出 {"error":...}）。一旦放行错误帧会导致 Written()==true、
-		// 下发 [DONE] 且按全额 prompt 计费，直接杀死透明换渠道重试。因此只要可见内容仍为 0，
-		// 文本类中继仍必须拦截并扣留错误帧。
-		if holdStructuralPrefix && info.ReceivedVisibleContentBytes == 0 && frameIsUpstreamError(data) {
-			if heldErrFrame == "" {
-				heldErrFrame = common.LocalLogPreview(data)
-				logger.LogWarn(c, "upstream error frame detected before visible content, withholding: %s", heldErrFrame)
+		} else if prefixExpired {
+			// 仅当结构帧前缀因超时 (2s) / 上限被迫提前放行、且后续仍停留在
+			// 无可见内容的可扣留前缀期时，继续拦截迟到的 {"error":...} 错误帧；
+			// 一旦收到任何非可扣留帧（如正文、图片 partial、Responses 终止事件），
+			// 即脱离前缀阶段、恢复直通交付。
+			if holdStructuralPrefix && info.ReceivedVisibleContentBytes == 0 && FrameIsHoldablePrefix(data) {
+				if frameIsUpstreamError(data) {
+					if heldErrFrame == "" {
+						heldErrFrame = common.LocalLogPreview(data)
+						logger.LogWarn(c, "upstream error frame detected after prefix timeout, withholding: %s", heldErrFrame)
+					}
+					return true
+				}
+			} else {
+				prefixExpired = false
 			}
-			return true
 		}
 		// 其中真正会渲染给用户的字节数：role/typed 状态帧不算交付，
 		// 断流后仍可安全换渠道重试。
@@ -550,6 +556,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		}
 		logger.LogWarn(c, fmt.Sprintf("结构帧扣留超时（%s, frames=%d, bytes=%d）仍无可见内容，按原序放行并提交响应",
 			holdPrefixTimeout, len(heldPrefix), heldPrefixBytes))
+		prefixExpired = true
 		flushHeldPrefixLocked()
 	}
 
@@ -764,7 +771,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	// 上游在交付任何可见内容前就明确报错（无论前缀是仍被扣留，还是因 2s 超时
 	// 已放行过 role 等结构帧）：按渠道故障/哨兵归因并保留上游原文，且绝不能
 	// 返回 nil（返回 nil 会触发 OaiStreamHandler 输出 [DONE] 并按全额 prompt 计费）。
-	if !isClientGone && holdStructuralPrefix && info.ReceivedVisibleContentBytes == 0 && heldErrFrame != "" {
+	if !isClientGone && holdStructuralPrefix && (deliveredFrames.Load() == 0 || prefixExpired) && info.ReceivedVisibleContentBytes == 0 && heldErrFrame != "" {
 		reason := upstreamHeldFrameReason(heldErrFrame)
 		logger.LogError(c, fmt.Sprintf("断流：渠道 #%d 首个可见内容前收到上游错误帧（%s, reason=%s），未交付可见内容，触发换渠道重试",
 			channelID, heldErrFrame, reason))
@@ -809,8 +816,8 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		} else if endReason, endErr := info.StreamStatus.EndState(); endReason == relaycommon.StreamEndReasonHandlerStop && endErr != nil {
 			// handler 主动停止且携带错误
 			streamBroken = true
-		} else if (deliveredFrames.Load() == 0 || (holdStructuralPrefix && info.ReceivedVisibleContentBytes == 0)) && info.StreamStatus.HasErrors() {
-			// 未交付可见正文即发生错误
+		} else if deliveredFrames.Load() == 0 && info.StreamStatus.HasErrors() {
+			// 首块未交付即发生错误
 			streamBroken = true
 		}
 	}
