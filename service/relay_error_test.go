@@ -734,4 +734,51 @@ func TestContextualReasoningHydrationOpaque400(t *testing.T) {
 		assert.Equal(t, BreakerQuota, decision.BreakerEffect)
 		assert.Equal(t, "upstream_quota_exhausted", decision.PolicyDecision.Reason)
 	})
+
+	t.Run("#455 模型不受当前账号模式支持 400 不被劫持为水合失败，且正确记 BreakerModelUnavailable", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		common.SetContextKey(c, constant.ContextKeyResponsesHadReasoning, true)
+		err := types.NewOpenAIError(errors.New("The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account."), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest)
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.False(t, IsContextualReasoningHydration(c, err))
+		assert.False(t, decision.StripResponsesReasoning)
+		assert.False(t, decision.ClearChannelAffinity)
+		assert.Equal(t, "retry", decision.PolicyDecision.Action)
+		assert.Equal(t, "model_unavailable_retry", decision.PolicyDecision.Reason)
+		assert.Equal(t, BreakerModelUnavailable, decision.BreakerEffect)
+	})
+
+	t.Run("#410 会话轮数上限 400 不触发熔断并标记解绑亲和（带推理历史时同步标记剥离）", func(t *testing.T) {
+		cPlain, _ := gin.CreateTestContext(httptest.NewRecorder())
+		turnErr := types.WithOpenAIError(types.OpenAIError{
+			Code:    "session_turn_limit_exceeded",
+			Message: "当前会话模型已回复 100 轮，达到上限。",
+		}, http.StatusBadRequest)
+		plainDecision := EvaluateRelayFailure(cPlain, turnErr, 2)
+		assert.Equal(t, "retry", plainDecision.PolicyDecision.Action)
+		assert.Equal(t, "session_turn_limit_exceeded", plainDecision.PolicyDecision.Reason)
+		assert.Equal(t, BreakerNone, plainDecision.BreakerEffect)
+		assert.True(t, plainDecision.ClearChannelAffinity)
+		assert.False(t, plainDecision.StripResponsesReasoning)
+
+		cReasoning, _ := gin.CreateTestContext(httptest.NewRecorder())
+		common.SetContextKey(cReasoning, constant.ContextKeyResponsesHadReasoning, true)
+		reasoningDecision := EvaluateRelayFailure(cReasoning, turnErr, 2)
+		assert.False(t, IsContextualReasoningHydration(cReasoning, turnErr))
+		assert.Equal(t, BreakerNone, reasoningDecision.BreakerEffect)
+		assert.True(t, reasoningDecision.ClearChannelAffinity)
+		assert.True(t, reasoningDecision.StripResponsesReasoning, "跨出原亲和渠道且带推理历史时需主动剥离密文")
+	})
+
+	t.Run("#152 结构化 model_not_found 触发 BreakerModelUnavailable 软降级", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		err := types.WithOpenAIError(types.OpenAIError{
+			Code:    "model_not_found",
+			Message: `Model "gpt-6.1-sol" is not available for this group`,
+		}, http.StatusNotFound)
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, "retry", decision.PolicyDecision.Action)
+		assert.Equal(t, "model_unavailable_retry", decision.PolicyDecision.Reason)
+		assert.Equal(t, BreakerModelUnavailable, decision.BreakerEffect)
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/constant"
@@ -858,4 +859,111 @@ func TestSelectChannelForRequestSkipsAndRejectsPinnedQuotaExhaustedChannel(t *te
 	assert.Nil(t, pinnedSelected)
 	require.NotNil(t, pinErr)
 	assert.Equal(t, 403, pinErr.StatusCode)
+}
+
+func TestSelectRetryChannelReusedParamPreservesBusyAndDegradedFallbacks(t *testing.T) {
+	t.Run("reused RetryParam keeps unattempted overloaded and degraded fallbacks", func(t *testing.T) {
+		db := setupChannelSelectTest(t)
+		common.MemoryCacheEnabled = false
+		const modelName = "test-reused-param-fallback-model"
+
+		const failedID, busyID, degradedID, healthyID = 7331, 7332, 7334, 7333
+		createTestChannelForSelectWeighted(t, db, failedID, "default", modelName, 0)
+		createTestChannelForSelectWeighted(t, db, busyID, "default", modelName, 1000)
+		createTestChannelForSelectWeighted(t, db, degradedID, "default", modelName, 1000)
+		createTestChannelForSelectWeighted(t, db, healthyID, "default", modelName, 0)
+
+		perModel := true
+		loadbalancer.SetPolicy(&loadbalancer.Policy{
+			Enabled: true,
+			Default: loadbalancer.ChannelPolicy{
+				MaxInflight: 1,
+				Breaker:     loadbalancer.BreakerPolicy{PerModel: &perModel, FailureThreshold: 5, CooldownSeconds: 300, HalfOpenProbes: 1},
+			},
+		})
+		t.Cleanup(func() { loadbalancer.SetPolicy(&loadbalancer.Policy{Enabled: false}) })
+
+		tr := loadbalancer.GlobalTracker()
+		busyHandle := tr.Begin(busyID, modelName)
+		t.Cleanup(func() { busyHandle.End(false, false) })
+		require.Greater(t, tr.DegradeChannelForFault(degradedID, modelName), time.Duration(0))
+
+		c, retry := newSelectRetryParam(modelName, nil)
+		c.Set("use_channel", []string{fmt.Sprintf("%d", failedID)})
+		retry.SetRetry(1)
+
+		// 第 1 轮重试：busyID/degradedID 权重最高，必先被扫到并短暂跳过，然后选中 healthyID。
+		selected, _, err := SelectRetryChannel(retry)
+		require.NoError(t, err)
+		require.NotNil(t, selected)
+		assert.Equal(t, healthyID, selected.Id)
+		assert.NotContains(t, retry.ExcludedIDs, busyID, "未实际尝试的 overloaded 渠道不得被永久写入 ExcludedIDs")
+		assert.NotContains(t, retry.ExcludedIDs, degradedID, "未实际尝试的 degraded 渠道不得被永久写入 ExcludedIDs")
+
+		// 第 2 轮重试复用同一个 *RetryParam：healthyID 失败后仍应兜底回 overloaded 的 busyID。
+		c.Set("use_channel", []string{fmt.Sprintf("%d", failedID), fmt.Sprintf("%d", healthyID)})
+		retry.SetRetry(2)
+		selected, _, err = SelectRetryChannel(retry)
+		require.NoError(t, err)
+		require.NotNil(t, selected, "复用 RetryParam 后不得误报无可用渠道，应回退到 overloaded 渠道")
+		assert.Equal(t, busyID, selected.Id)
+
+		// 第 3 轮重试复用同一个 *RetryParam：busyID 也失败后仍应兜底回 degraded 的 degradedID。
+		c.Set("use_channel", []string{fmt.Sprintf("%d", failedID), fmt.Sprintf("%d", healthyID), fmt.Sprintf("%d", busyID)})
+		retry.SetRetry(3)
+		selected, _, err = SelectRetryChannel(retry)
+		require.NoError(t, err)
+		require.NotNil(t, selected, "复用 RetryParam 后仍应保留 degraded 兜底渠道")
+		assert.Equal(t, degradedID, selected.Id)
+	})
+
+	t.Run("degraded mutex member 154 does not lock healthy siblings 151 or 274", func(t *testing.T) {
+		db := setupChannelSelectTest(t)
+		common.MemoryCacheEnabled = false
+		const modelName = "test-degraded-mutex-no-lockout-model"
+
+		const failedID, degraded154, sibling151, sibling274 = 7335, 154, 151, 274
+		createTestChannelForSelectWeighted(t, db, failedID, "default", modelName, 0)
+		createTestChannelForSelectWeighted(t, db, degraded154, "default", modelName, 1000)
+		createTestChannelForSelectWeighted(t, db, sibling151, "default", modelName, 0)
+
+		perModel := true
+		loadbalancer.SetPolicy(&loadbalancer.Policy{
+			Enabled: true,
+			Default: loadbalancer.ChannelPolicy{
+				MaxInflight: 8,
+				Breaker:     loadbalancer.BreakerPolicy{PerModel: &perModel, FailureThreshold: 5, CooldownSeconds: 300, HalfOpenProbes: 1},
+			},
+			Channels: map[int]loadbalancer.ChannelPolicy{
+				degraded154: {
+					BreakerExempt: true,
+					MaxInflight:   8,
+					Breaker:       loadbalancer.BreakerPolicy{PerModel: &perModel, FailureThreshold: 5, CooldownSeconds: 300, HalfOpenProbes: 1},
+				},
+			},
+		})
+		t.Cleanup(func() { loadbalancer.SetPolicy(&loadbalancer.Policy{Enabled: false}) })
+
+		tr := loadbalancer.GlobalTracker()
+		tr.ResetChannelBreakers(degraded154)
+		tr.ResetChannelBreakers(sibling151)
+		tr.ResetChannelBreakers(sibling274)
+		t.Cleanup(func() {
+			tr.ResetChannelBreakers(degraded154)
+			tr.ResetChannelBreakers(sibling151)
+			tr.ResetChannelBreakers(sibling274)
+		})
+		require.Greater(t, tr.DegradeChannelForFault(degraded154, modelName), time.Duration(0))
+
+		c, retry := newSelectRetryParam(modelName, nil)
+		c.Set("use_channel", []string{fmt.Sprintf("%d", failedID)})
+		retry.SetRetry(1)
+
+		selected, _, err := SelectRetryChannel(retry)
+		require.NoError(t, err)
+		require.NotNil(t, selected, "降级但未熔断且未尝试的 #154 不得在扫描阶段锁死健康兄弟 #151")
+		assert.Equal(t, sibling151, selected.Id)
+		assert.NotContains(t, retry.ExcludedIDs, degraded154)
+		assert.NotContains(t, retry.ExcludedIDs, sibling274)
+	})
 }

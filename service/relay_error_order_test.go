@@ -142,3 +142,34 @@ func TestClassifyBreakerEffectMatchesRetryClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestDecideRelayRetryModelUnavailableAndSessionTurnBeforeAlwaysSkipGates(t *testing.T) {
+	c := newRetryDecisionContext(t)
+
+	planMissing := types.NewErrorWithStatusCode(
+		errors.New("Model hy4-flash-free isn't included in OpenCode Go."),
+		types.ErrorCodeBadResponseBody,
+		http.StatusBadRequest,
+	)
+	require.True(t, operation_setting.IsAlwaysSkipRetryCode(planMissing.GetErrorCode()))
+	decision := DecideRelayRetry(c, planMissing, 3)
+	assert.Equal(t, "retry", decision.Action)
+	assert.Equal(t, "model_unavailable_retry", decision.Reason)
+
+	thinkingHist := types.NewErrorWithStatusCode(
+		errors.New("The `reasoning_content` in the thinking mode must be passed back to the API."),
+		types.ErrorCodeBadResponseBody,
+		http.StatusBadRequest,
+	)
+	decision = DecideRelayRetry(c, thinkingHist, 3)
+	assert.Equal(t, "retry", decision.Action)
+	assert.Equal(t, "thinking_history_incompatible", decision.Reason)
+
+	turnLimit := types.WithOpenAIError(types.OpenAIError{
+		Code:    "session_turn_limit_exceeded",
+		Message: "当前会话模型已回复 100 轮，达到上限。This conversation has reached 100 model turns.",
+	}, http.StatusBadRequest)
+	decision = DecideRelayRetry(c, turnLimit, 3)
+	assert.Equal(t, "retry", decision.Action)
+	assert.Equal(t, "session_turn_limit_exceeded", decision.Reason)
+}

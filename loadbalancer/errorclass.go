@@ -105,6 +105,7 @@ func hasExplicitPeriodicOrDepletedQuotaMessage(msg string) bool {
 		strings.Contains(msg, "只剩 0 额度") ||
 		strings.Contains(msg, "只剩0额度") ||
 		strings.Contains(msg, "今日可用额度不足") ||
+		strings.Contains(msg, "额度已用尽") ||
 		strings.Contains(msg, "已达到周期限制")
 }
 
@@ -179,6 +180,7 @@ func IsUpstreamQuotaError(err *types.NewAPIError) bool {
 		strings.Contains(msg, "用量上限") ||
 		strings.Contains(msg, "今日已用完") ||
 		strings.Contains(msg, "额度已用完") ||
+		strings.Contains(msg, "额度已用尽") ||
 		strings.Contains(msg, "额度不足") ||
 		strings.Contains(msg, "余额不足") ||
 		// 上游 new-api 家族（本网关同源）在预扣费失败时回的是这句，
@@ -546,6 +548,9 @@ func IsUpstreamRelayError(err *types.NewAPIError) bool {
 	if IsCodexValidationBadRequest(err) {
 		return false
 	}
+	if IsUpstreamSessionTurnLimitError(err) {
+		return false
+	}
 	if IsThinkingModeHistoryError(err) {
 		return true
 	}
@@ -741,6 +746,38 @@ func IsUpstreamMaxTokensTooLarge(err *types.NewAPIError) bool {
 		if strings.Contains(msg, phrase) {
 			return true
 		}
+	}
+	return false
+}
+
+// IsUpstreamSessionTurnLimitError 判断是否为单渠道上游对单个会话轮数的自定义上限错误
+// （如 #410 返回 HTTP 400 + error_code="session_turn_limit_exceeded"：
+// 「当前会话模型已回复 100 轮，达到上限... This conversation has reached 100 model turns」）。
+// 该限制属于单渠道上游策略而非客户端格式错误，且该渠道对短会话完全健康：
+// 网关应解除会话亲和绑定并换其他无此轮数限制的渠道重试，同时绝不计入渠道故障或自动禁用。
+func IsUpstreamSessionTurnLimitError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	for _, rawCode := range []string{string(err.GetErrorCode()), relayErrorCodeString(err.RelayError)} {
+		switch strings.ToLower(strings.TrimSpace(rawCode)) {
+		case "session_turn_limit_exceeded", "session_turn_limit", "turn_limit_exceeded", "conversation_turn_limit_exceeded":
+			return true
+		}
+	}
+	hasTurnLimitText := func(msg string) bool {
+		if msg == "" {
+			return false
+		}
+		return strings.Contains(msg, "session_turn_limit_exceeded") ||
+			(strings.Contains(msg, "会话") && strings.Contains(msg, "轮") && strings.Contains(msg, "上限")) ||
+			(strings.Contains(msg, "conversation has reached") && strings.Contains(msg, "turns"))
+	}
+	if hasTurnLimitText(strings.ToLower(err.Error())) {
+		return true
+	}
+	if _, _, message, ok := openAIErrorFields(err.RelayError); ok && hasTurnLimitText(message) {
+		return true
 	}
 	return false
 }
@@ -941,9 +978,17 @@ func IsUpstreamModelUnavailableError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
+	if IsResponsesAPINotSupportedError(err) {
+		return false
+	}
 	// 网关侧临时不可用是本判据的子集（同样换渠道重试 + 按模型熔断），措辞只在
 	// IsUpstreamGatewayModelDisabled 维护一份，避免两份关键词表漂移。
 	if IsUpstreamGatewayModelDisabled(err) {
+		return true
+	}
+	if !IsRoutingExhaustedError(err) &&
+		(strings.EqualFold(string(err.GetErrorCode()), "model_not_found") ||
+			strings.EqualFold(relayErrorCodeString(err.RelayError), "model_not_found")) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
@@ -953,6 +998,7 @@ func IsUpstreamModelUnavailableError(err *types.NewAPIError) bool {
 		strings.Contains(msg, "model_not_found") ||
 		strings.Contains(msg, "unknown model") ||
 		strings.Contains(msg, "no such model") ||
+		(strings.Contains(msg, "model") && (strings.Contains(msg, "isn't included in") || strings.Contains(msg, "is not included in"))) ||
 		// "The model `x` does not exist" 这类措辞只有和 model 同时出现才算数：
 		// 单独的 "does not exist" 会把 "session does not exist" 之类的无关 404 一起误伤。
 		(strings.Contains(msg, "does not exist") && strings.Contains(msg, "model")) ||
@@ -975,6 +1021,8 @@ func IsUpstreamGatewayModelDisabled(err *types.NewAPIError) bool {
 		strings.Contains(msg, "model_is_disabled") ||
 		strings.Contains(msg, "model is not available") ||
 		strings.Contains(msg, "model not available") ||
+		(strings.Contains(msg, "model") && (strings.Contains(msg, "is not available for this group") || strings.Contains(msg, "not available for this group"))) ||
+		(strings.Contains(msg, "model") && strings.Contains(msg, "is not supported when using")) ||
 		(strings.Contains(msg, "модель") &&
 			(strings.Contains(msg, "недоступна") || strings.Contains(msg, "недоступен")))
 }

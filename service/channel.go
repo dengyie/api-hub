@@ -241,6 +241,11 @@ func classifyAutoDisable(channelId int, err *types.NewAPIError) autoDisableVerdi
 	if _, isParamErr := loadbalancer.IsParamNotSupportedError(err); isParamErr {
 		return autoDisableVerdict{}
 	}
+	// 单渠道自定义会话轮数上限或未明说上限的 max_tokens 超限：
+	// 渠道对其余短会话/小请求完全健康，不得纳入自动禁用计数。
+	if loadbalancer.IsUpstreamSessionTurnLimitError(err) || loadbalancer.IsUpstreamMaxTokensTooLarge(err) {
+		return autoDisableVerdict{}
+	}
 	// 推理水合（解密）失败属于跨账号会话密文不兼容，剥离密文重试即可自愈，不得触发自动禁用
 	if loadbalancer.IsReasoningHydrationError(err) {
 		return autoDisableVerdict{}

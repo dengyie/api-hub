@@ -332,3 +332,50 @@ func TestPeriodicQuota429AndGroupExhaustedProduction(t *testing.T) {
 	assert.True(t, IsRoutingExhaustedError(ch65), "#65 分组无可用实例应豁免不可逆禁用")
 	assert.True(t, IsUpstreamRelayError(ch65), "#65 应触发换渠道重试与模型级熔断")
 }
+
+// TestSessionTurnLimitAndModelUnavailableProduction 覆盖全站 72h 故障盘点提取的真实报文：
+//   - #410: HTTP 400 code=session_turn_limit_exceeded（单渠道会话 100/105 轮上限）
+//   - #152: HTTP 404 code=model_not_found（Model "gpt-6.1-sol" is not available for this group）
+//   - #455: HTTP 400 The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.
+//   - #480: HTTP 400 Model hy4-flash-free isn't included in OpenCode Go.
+//   - #386: HTTP 429 WorkBuddy: 额度已用尽...
+func TestSessionTurnLimitAndModelUnavailableProduction(t *testing.T) {
+	ch410 := types.WithOpenAIError(types.OpenAIError{
+		Code:    "session_turn_limit_exceeded",
+		Message: "当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns.",
+	}, http.StatusBadRequest)
+	assert.True(t, IsUpstreamSessionTurnLimitError(ch410))
+	assert.False(t, IsUpstreamRelayError(ch410), "会话轮数上限渠道本身健康，不得按中继故障熔断")
+	assert.False(t, IsUpstreamModelUnavailableError(ch410))
+	assert.False(t, IsUpstreamSessionTurnLimitError(newTextError("Invalid request parameter", http.StatusBadRequest)))
+
+	ch152 := types.WithOpenAIError(types.OpenAIError{
+		Code:    "model_not_found",
+		Message: `Model "gpt-6.1-sol" is not available for this group`,
+	}, http.StatusNotFound)
+	assert.True(t, IsUpstreamGatewayModelDisabled(ch152))
+	assert.True(t, IsUpstreamModelUnavailableError(ch152))
+
+	codeOnlyNotFound := types.WithOpenAIError(types.OpenAIError{
+		Code:    "model_not_found",
+		Message: "resource unavailable",
+	}, http.StatusNotFound)
+	assert.True(t, IsUpstreamModelUnavailableError(codeOnlyNotFound), "结构化 code=model_not_found 必须识别")
+
+	routingWithCode := types.WithOpenAIError(types.OpenAIError{
+		Code:    "model_not_found",
+		Message: "No available channel for model gpt-6.1-sol under group default",
+	}, http.StatusServiceUnavailable)
+	assert.False(t, IsUpstreamModelUnavailableError(routingWithCode), "路由池耗尽即使带 model_not_found 也绝不能落入永久模型禁用")
+
+	ch455 := newTextError("The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.", http.StatusBadRequest)
+	assert.True(t, IsUpstreamGatewayModelDisabled(ch455))
+	assert.True(t, IsUpstreamModelUnavailableError(ch455))
+
+	ch480 := newTextError("Model hy4-flash-free isn't included in OpenCode Go. See the models it includes at https://opencode.ai/docs", http.StatusBadRequest)
+	assert.False(t, IsUpstreamGatewayModelDisabled(ch480))
+	assert.True(t, IsUpstreamModelUnavailableError(ch480))
+
+	ch386 := newTextError("WorkBuddy: 额度已用尽，请访问以下链接，购买加量包以获取更多额度", http.StatusTooManyRequests)
+	assert.True(t, IsUpstreamQuotaError(ch386))
+}

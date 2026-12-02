@@ -3,6 +3,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 
@@ -315,10 +316,36 @@ func applyMutexGroupExclusions(excluded map[int]struct{}) {
 func (r *channelCandidates) pickAvailable(mutexOnSkip bool) (*model.Channel, string, error) {
 	param := r.param
 	tracker := loadbalancer.GlobalTracker()
-	exclude := func(id int) {
-		param.ExcludedIDs[id] = struct{}{}
+
+	// persistent 只记「本轮确实已确定不可用」的排除项（入口已失败渠道 + 熔断已打开渠道及其互斥兄弟），
+	// scan 仅用于本次 pickAvailable 循环跳过过载/降级渠道；退出时恢复为 persistent，
+	// 防止复用同一个 *RetryParam 重试时把未尝试过的繁忙/降级兜底渠道永久剔除。
+	hadNilExcluded := param.ExcludedIDs == nil
+	persistent := maps.Clone(param.ExcludedIDs)
+	if persistent == nil {
+		persistent = make(map[int]struct{})
+	}
+	scan := maps.Clone(persistent)
+	param.ExcludedIDs = scan
+	defer func() {
+		if hadNilExcluded && len(persistent) == 0 {
+			param.ExcludedIDs = nil
+			return
+		}
+		param.ExcludedIDs = persistent
+	}()
+
+	excludeScan := func(id int) {
+		scan[id] = struct{}{}
+	}
+	excludePersistent := func(id int) {
+		persistent[id] = struct{}{}
+		scan[id] = struct{}{}
 		if mutexOnSkip {
-			applyMutexGroupExclusions(param.ExcludedIDs)
+			applyMutexGroupExclusions(persistent)
+			for mid := range persistent {
+				scan[mid] = struct{}{}
+			}
 		}
 	}
 
@@ -341,8 +368,10 @@ func (r *channelCandidates) pickAvailable(mutexOnSkip bool) (*model.Channel, str
 					minInflight = inflight
 					overloaded, overloadedGroup = channel, group
 				}
+				excludeScan(channel.Id)
+			} else {
+				excludePersistent(channel.Id)
 			}
-			exclude(channel.Id)
 			continue
 		}
 		if tracker.IsDegraded(channel.Id, param.ModelName) {
@@ -350,11 +379,19 @@ func (r *channelCandidates) pickAvailable(mutexOnSkip bool) (*model.Channel, str
 				degraded, degradedGroup = channel, group
 			}
 			logger.LogDebug(param.Ctx, "loadbalancer: channel #%d is degraded, deprioritized", channel.Id)
-			exclude(channel.Id)
+			excludeScan(channel.Id)
 			continue
 		}
-		if ok, _ := tracker.IsAvailable(channel.Id, param.ModelName); !ok {
-			exclude(channel.Id)
+		if ok, reason := tracker.IsAvailable(channel.Id, param.ModelName); !ok {
+			if reason == loadbalancer.ReasonOverloaded {
+				if inflight := tracker.Inflight(channel.Id); inflight < minInflight {
+					minInflight = inflight
+					overloaded, overloadedGroup = channel, group
+				}
+				excludeScan(channel.Id)
+			} else {
+				excludePersistent(channel.Id)
+			}
 			continue
 		}
 		return channel, group, nil

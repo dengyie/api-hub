@@ -191,3 +191,52 @@ func TestEOLGone410AutoDisablesAndPeriodicSignInQuotaStaysOnline(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionTurnLimitGroupUnavailableAndPlanMissingAutoDisableContract(t *testing.T) {
+	newCorroborationFixture(t, 3)
+
+	t.Run("#410 session_turn_limit_exceeded never auto-disables", func(t *testing.T) {
+		const channelID = 9309
+		defer loadbalancer.ResetCorroborationForChannel(channelID)
+
+		err := types.WithOpenAIError(types.OpenAIError{
+			Code:    "session_turn_limit_exceeded",
+			Message: "当前会话模型已回复 100 轮，达到上限。This conversation has reached 100 model turns.",
+		}, http.StatusBadRequest)
+		assertNeverDisables(t, channelID, "gpt-6.1-sol", err, "单渠道会话轮数上限不得触发自动禁用")
+	})
+
+	t.Run("#152 group unavailable and #455 account mode unsupported never auto-disable", func(t *testing.T) {
+		const ch152, ch455 = 9310, 9311
+		defer loadbalancer.ResetCorroborationForChannel(ch152)
+		defer loadbalancer.ResetCorroborationForChannel(ch455)
+
+		err152 := types.WithOpenAIError(types.OpenAIError{
+			Code:    "model_not_found",
+			Message: `Model "gpt-6.1-sol" is not available for this group`,
+		}, http.StatusNotFound)
+		assertNeverDisables(t, ch152, "gpt-6.1-sol", err152, "分组级不可用豁免永久禁用")
+
+		err455 := newProtocolError(
+			"The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.",
+			types.ErrorCodeBadResponseStatusCode,
+			http.StatusBadRequest,
+		)
+		assertNeverDisables(t, ch455, "gpt-6.1-sol", err455, "账号模式不支持豁免永久禁用")
+	})
+
+	t.Run("#480 model not included in plan triggers model-scoped auto-disable", func(t *testing.T) {
+		const channelID = 9312
+		defer loadbalancer.ResetCorroborationForChannel(channelID)
+
+		err480 := newProtocolError(
+			"Model hy4-flash-free isn't included in OpenCode Go. See the models it includes at https://opencode.ai/docs",
+			types.ErrorCodeBadResponseBody,
+			http.StatusBadRequest,
+		)
+		assert.True(t, isModelScopedAutoDisable(err480), "套餐缺失应仅摘单模型而非整条渠道")
+		assert.False(t, ShouldDisableChannelCorroborated(channelID, "hy4-flash", err480))
+		assert.False(t, ShouldDisableChannelCorroborated(channelID, "hy4-flash", err480))
+		assert.True(t, ShouldDisableChannelCorroborated(channelID, "hy4-flash", err480))
+	})
+}

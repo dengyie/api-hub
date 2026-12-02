@@ -337,6 +337,9 @@ func executeRelayAttempt(
 		// 自愈只对本次重试有效，下一次请求立刻复现。
 		service.ClearCurrentChannelAffinityCache(c)
 		logger.LogWarn(c, fmt.Sprintf("渠道 #%d [%s] 上游推理水合失败 (Encrypted content cannot be decrypted)，已标记后续重试自动清洗加密项并自愈", channel.Id, relayInfo.OriginModelName))
+	} else if failureEval.ClearChannelAffinity {
+		service.ClearCurrentChannelAffinityCache(c)
+		logger.LogInfo(c, fmt.Sprintf("渠道 #%d [%s] 触发单渠道会话轮数上限，已解除会话亲和绑定并换渠道重试", channel.Id, relayInfo.OriginModelName))
 	}
 	processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 

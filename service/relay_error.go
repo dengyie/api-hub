@@ -52,6 +52,7 @@ type FailureDecision struct {
 	LearnedParam            string
 	LearnedLimit            uint
 	StripResponsesReasoning bool
+	ClearChannelAffinity    bool
 	IsPreStreamNonTTFT      bool
 }
 
@@ -142,6 +143,22 @@ func IsContextualReasoningHydration(c *gin.Context, err *types.NewAPIError) bool
 	if err.StatusCode != http.StatusBadRequest {
 		return false
 	}
+	// 若错误已有明确的非水合成因（模型不支持/不可用、额度、权限、路由池空、协议不支持、
+	// 会话轮数上限、限流等），即使报文附带 "bad response status code 400" 也不得被劫持。
+	msg := strings.ToLower(err.Error())
+	if loadbalancer.IsUpstreamQuotaError(err) ||
+		loadbalancer.IsUpstreamPermissionError(err) ||
+		loadbalancer.IsUpstreamModelUnavailableError(err) ||
+		loadbalancer.IsRoutingExhaustedError(err) ||
+		loadbalancer.IsThinkingModeHistoryError(err) ||
+		loadbalancer.IsUpstreamRoutingError(err) ||
+		loadbalancer.IsResponsesAPINotSupportedError(err) ||
+		loadbalancer.IsUpstreamSessionTurnLimitError(err) ||
+		loadbalancer.IsUpstreamRateLimitError(err) ||
+		strings.Contains(msg, "model is not supported") ||
+		strings.Contains(msg, "model not supported") {
+		return false
+	}
 	return loadbalancer.IsUpstreamRelayError(err)
 }
 
@@ -170,11 +187,21 @@ func EvaluateRelayFailure(c *gin.Context, err *types.NewAPIError, retryTimes int
 	if limit, ok := loadbalancer.ParseMaxCompletionTokensLimit(err); ok {
 		decision.LearnedLimit = limit
 	}
+	if loadbalancer.IsUpstreamSessionTurnLimitError(err) {
+		decision.ClearChannelAffinity = true
+		if common.GetContextKeyBool(c, constant.ContextKeyResponsesHadReasoning) {
+			decision.StripResponsesReasoning = true
+		}
+	}
 	if loadbalancer.IsReasoningHydrationError(err) || IsContextualReasoningHydration(c, err) {
 		decision.StripResponsesReasoning = true
 	}
+	if decision.StripResponsesReasoning {
+		decision.ClearChannelAffinity = true
+	}
 
 	decision.IsPreStreamNonTTFT = err.StatusCode != 400 &&
+		!loadbalancer.IsUpstreamSessionTurnLimitError(err) &&
 		!loadbalancer.IsTTFTTimeout(err) &&
 		!loadbalancer.IsEmptyStream(err) &&
 		!loadbalancer.IsEmptyStreamBudget(err) &&
@@ -340,6 +367,11 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if loadbalancer.IsUpstreamMaxTokensTooLarge(err) {
 		return PolicyDecision{Action: "retry", Reason: "max_tokens_too_large", Source: "loadbalancer"}
 	}
+	// 单渠道自定义会话轮数上限（如 #410 回复满 100 轮返 400 session_turn_limit_exceeded）：
+	// 解除会话亲和后换其他渠道重试即可续接。
+	if loadbalancer.IsUpstreamSessionTurnLimitError(err) {
+		return PolicyDecision{Action: "retry", Reason: "session_turn_limit_exceeded", Source: "loadbalancer"}
+	}
 	// 以下三类必须**先于** alwaysSkipCodes / 状态码区间闸门判定（即位于
 	// 下方 IsAlwaysSkipRetryCode 那两道闸门之前）。
 	//
@@ -420,21 +452,19 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if code < 100 || code > 599 {
 		return PolicyDecision{Action: "retry", Reason: "unrecognized_status", Source: "system"}
 	}
-	if operation_setting.IsAlwaysSkipRetryCode(err.GetErrorCode()) || operation_setting.IsAlwaysSkipRetryStatusCode(code) {
-		return PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}
-	}
-	// 智能负载：思考模式历史消息校验不兼容（如 "The `reasoning_content` in the thinking mode must be passed back"），换渠道重试
+	// 智能负载：思考模式历史消息校验不兼容 / 上游模型不可用或套餐不支持必须先于
+	// alwaysSkipCodes 与状态码表判定，防止 400+bad_response_body 被提前杀死。
 	if loadbalancer.IsThinkingModeHistoryError(err) {
 		return PolicyDecision{Action: "retry", Reason: "thinking_history_incompatible", Source: "loadbalancer"}
 	}
-	// 水合失败 / Codex 校验 / Responses API 不支持这三类**不在这里判**：
-	// 它们必须在 alwaysSkipCodes 与状态码区间两道闸门之前就截获，见上方
-	// ParseMaxCompletionTokensLimit 之后的那组分支（此处若再写一遍就是
-	// 永远走不到的死代码，且会让读者误以为闸门之后仍有兜底）。
-	// 智能负载：上游模型不可用/已禁用/未配置（如 "model not found"、"model is disabled on this gateway"），换渠道重试
 	if loadbalancer.IsUpstreamModelUnavailableError(err) {
 		return PolicyDecision{Action: "retry", Reason: "model_unavailable_retry", Source: "loadbalancer"}
 	}
+	if operation_setting.IsAlwaysSkipRetryCode(err.GetErrorCode()) || operation_setting.IsAlwaysSkipRetryStatusCode(code) {
+		return PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}
+	}
+	// 水合失败 / Codex 校验 / Responses API 不支持 / 思考历史 / 模型不可用这几类**不在这里判**：
+	// 它们必须在 alwaysSkipCodes 与状态码区间两道闸门之前就截获。
 	// 智能负载：上游中继站报告代理异常（如 "来自上游渠道的报错: bad response status code 400"，换渠道重试）
 	if loadbalancer.IsUpstreamRelayError(err) {
 		return PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}
