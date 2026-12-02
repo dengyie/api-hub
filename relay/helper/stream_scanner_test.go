@@ -1936,3 +1936,103 @@ func TestStreamScannerHandler_HoldsStructuralPrefix_ExpireDoesNotCommitSentinel(
 	defer mu.Unlock()
 	assert.Empty(t, got, "哨兵帧与前缀都不得下发给客户端")
 }
+
+// holdPrefixTimeout (2s) 到期放行 role 结构帧之后，上游在 >2s 才吐出错误帧（长上下文
+// prefill 场景下 #480 在第 34s 返回 503）：虽然 deliveredFrames>=1，但可见正文仍为零，
+// 错误帧必须继续被扣留且返回 StreamBrokenError，绝不能放行并正常收尾 ([DONE])。
+func TestStreamScannerHoldPrefix_PostExpireErrorFrameWithheldAndBroken(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	errFrame := `{"error":{"message":"Mistral Vibe (Auto): 503 Service Unavailable","code":503}}`
+	pr, pw := io.Pipe()
+	c, resp, info := setupStreamTest(t, pr)
+
+	var mu sync.Mutex
+	var got []string
+	done := make(chan error, 1)
+	go func() {
+		done <- StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+			mu.Lock()
+			got = append(got, data)
+			mu.Unlock()
+		})
+	}()
+
+	_, err := pw.Write([]byte("data: " + roleFrame + "\n"))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == 1
+	}, holdPrefixTimeout+3*time.Second, 20*time.Millisecond,
+		"超过 holdPrefixTimeout 后 role 结构帧应先行放行")
+
+	_, err = pw.Write([]byte("data: " + errFrame + "\n" + "data: [DONE]\n"))
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+
+	select {
+	case err := <-done:
+		var brokenErr *loadbalancer.StreamBrokenError
+		require.ErrorAs(t, err, &brokenErr)
+		assert.Equal(t, "upstream_error_frame", brokenErr.Reason)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream to finish")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{roleFrame}, got, "超时后到达的上游错误帧不得下发给 dataHandler")
+	assert.Zero(t, info.ReceivedVisibleContentBytes, "错误帧被拦截，可见内容字节数仍为 0")
+}
+
+// holdPrefixTimeout (2s) 到期放行 role 结构帧之后，上游再返回反滥用哨兵帧 + [DONE]：
+// 必须按 upstream_sentinel_frame 中断以触发透明 failover，不得放行哨兵文案。
+func TestStreamScannerHoldPrefix_PostExpireSentinelWithheldAndBroken(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	sentinelFrame := `{"id":"chatcmpl-freeipblk000","choices":[{"index":0,"delta":{"content":"本站仅限主流 Coding 客户端/CLI 使用"}}]}`
+	pr, pw := io.Pipe()
+	c, resp, info := setupStreamTest(t, pr)
+
+	var mu sync.Mutex
+	var got []string
+	done := make(chan error, 1)
+	go func() {
+		done <- StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+			mu.Lock()
+			got = append(got, data)
+			mu.Unlock()
+		})
+	}()
+
+	_, err := pw.Write([]byte("data: " + roleFrame + "\n"))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == 1
+	}, holdPrefixTimeout+3*time.Second, 20*time.Millisecond)
+
+	_, err = pw.Write([]byte("data: " + sentinelFrame + "\n" + "data: [DONE]\n"))
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+
+	select {
+	case err := <-done:
+		var brokenErr *loadbalancer.StreamBrokenError
+		require.ErrorAs(t, err, &brokenErr)
+		assert.Equal(t, "upstream_sentinel_frame", brokenErr.Reason)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream to finish")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{roleFrame}, got, "超时后到达的哨兵帧不得下发给 dataHandler")
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+}

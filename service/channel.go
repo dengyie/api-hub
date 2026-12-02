@@ -280,7 +280,7 @@ func classifyAutoDisable(channelId int, err *types.NewAPIError) autoDisableVerdi
 	// 确定性失效优先于一切：模型映射失效与 OAuth 凭据刷新失效都不会自愈，
 	// 留在池子里等于每次请求都白烧一轮换渠道重试。自动禁用状态码默认只有 401，
 	// 覆盖不到 404「模型不存在」这类返回码。
-	if loadbalancer.IsUpstreamModelUnavailableError(err) {
+	if loadbalancer.IsUpstreamModelUnavailableError(err) || loadbalancer.IsEOLError(err) {
 		return autoDisableVerdict{Disable: true, Class: loadbalancer.CorroborationClassModelUnavailable}
 	}
 	if types.IsChannelError(err) {

@@ -188,3 +188,57 @@ func TestResponsesCustomToolNameConflictIsDropped(t *testing.T) {
 	_, _, err = AttachRequest(types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: "gpt-test"}, set, &convmeta.Options{ToolLossPolicy: types.ConversionLossPolicySafe})
 	require.Error(t, err)
 }
+
+func TestClaudeWebSearchOnlyOmitsToolChoiceAndParallelToolCallsOnOpenAIChat(t *testing.T) {
+	t.Parallel()
+
+	request := &dto.ClaudeRequest{
+		Model: "claude-sonnet-4-5",
+		Tools: []map[string]any{
+			{"type": "web_search_20250305", "name": "web_search"},
+		},
+		ToolChoice: map[string]any{
+			"type":                      "auto",
+			"disable_parallel_tool_use": true,
+		},
+	}
+	_, set, err := ExtractRequest(types.RelayFormatClaude, request)
+	require.NoError(t, err)
+
+	out, diagnostics, err := AttachRequest(types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: "deepseek-v4-flash"}, set, &convmeta.Options{ToolLossPolicy: types.ConversionLossPolicyStrict})
+	require.NoError(t, err)
+	target := out.(*dto.GeneralOpenAIRequest)
+	require.NotNil(t, target.WebSearchOptions)
+	assert.Empty(t, target.Tools)
+	assert.Nil(t, target.ToolChoice, "Chat Completions 必须省略空 tools 时的 tool_choice")
+	assert.Nil(t, target.ParallelTooCalls, "Chat Completions 必须省略空 tools 时的 parallel_tool_calls")
+	assert.Empty(t, diagnostics)
+}
+
+func TestClaudeWebSearchWithFunctionToolPreservesAutoToolChoiceOnOpenAIChat(t *testing.T) {
+	t.Parallel()
+
+	request := &dto.ClaudeRequest{
+		Model: "claude-sonnet-4-5",
+		Tools: []map[string]any{
+			{"type": "web_search_20250305", "name": "web_search"},
+			{"name": "read_file", "description": "read file", "input_schema": map[string]any{"type": "object"}},
+		},
+		ToolChoice: map[string]any{
+			"type":                      "auto",
+			"disable_parallel_tool_use": true,
+		},
+	}
+	_, set, err := ExtractRequest(types.RelayFormatClaude, request)
+	require.NoError(t, err)
+
+	out, diagnostics, err := AttachRequest(types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: "deepseek-v4-flash"}, set, &convmeta.Options{})
+	require.NoError(t, err)
+	target := out.(*dto.GeneralOpenAIRequest)
+	require.NotNil(t, target.WebSearchOptions)
+	require.Len(t, target.Tools, 1)
+	assert.Equal(t, "auto", target.ToolChoice)
+	require.NotNil(t, target.ParallelTooCalls)
+	assert.False(t, *target.ParallelTooCalls)
+	assert.Empty(t, diagnostics)
+}

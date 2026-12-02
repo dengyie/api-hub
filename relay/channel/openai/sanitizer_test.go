@@ -120,6 +120,53 @@ func TestStripOpenAIParam(t *testing.T) {
 		// Original array untouched
 		assert.Equal(t, "reasoning text", *origMsgs[1].ReasoningContent)
 	})
+
+	t.Run("strip message_name keeps function role and original slice", func(t *testing.T) {
+		toolName, fnName, userName := "Read", "legacy_fn", "alice"
+		origMsgs := []dto.Message{
+			{Role: "user", Content: "hi", Name: &userName},
+			{Role: "tool", Content: "file body", ToolCallId: "call_1", Name: &toolName},
+			{Role: "function", Content: "{}", Name: &fnName},
+		}
+		req := &dto.GeneralOpenAIRequest{Messages: origMsgs}
+		StripOpenAIParam(req, "message_name")
+		assert.Nil(t, req.Messages[0].Name)
+		assert.Nil(t, req.Messages[1].Name)
+		require.NotNil(t, req.Messages[2].Name)
+		assert.Equal(t, "legacy_fn", *req.Messages[2].Name)
+		// 外层重试复用的原始消息不得被渠道级裁剪改写。
+		require.NotNil(t, origMsgs[1].Name)
+		assert.Equal(t, "Read", *origMsgs[1].Name)
+	})
+
+	t.Run("strip cache_control cleans both MediaContent and raw map slices via copy-on-write", func(t *testing.T) {
+		origMedia := []dto.MediaContent{
+			{Type: "text", Text: "hi", CacheControl: []byte(`{"type":"ephemeral"}`)},
+		}
+		rawPart := map[string]any{
+			"type":          "text",
+			"text":          "hello",
+			"cache_control": map[string]any{"type": "ephemeral"},
+		}
+		msg1 := dto.Message{Role: "user"}
+		msg1.SetMediaContent(origMedia)
+		msg2 := dto.Message{Role: "user", Content: []any{rawPart}}
+		req := &dto.GeneralOpenAIRequest{
+			Messages: []dto.Message{msg1, msg2},
+		}
+
+		StripOpenAIParam(req, "cache_control")
+
+		cleanedMedia := req.Messages[0].Content.([]dto.MediaContent)
+		assert.Nil(t, cleanedMedia[0].CacheControl)
+		assert.NotNil(t, origMedia[0].CacheControl, "original slice must not be mutated")
+
+		cleanedRaw := req.Messages[1].Content.([]any)[0].(map[string]any)
+		_, hasCleaned := cleanedRaw["cache_control"]
+		assert.False(t, hasCleaned)
+		_, hasOrig := rawPart["cache_control"]
+		assert.True(t, hasOrig, "original map must not be mutated")
+	})
 }
 
 func TestSanitizeAssistantReasoningHistory(t *testing.T) {

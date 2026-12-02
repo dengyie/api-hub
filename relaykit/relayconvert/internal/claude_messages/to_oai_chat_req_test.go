@@ -2,6 +2,7 @@ package claudemessages
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/dengyie/apihub/relaykit/dto"
@@ -148,4 +149,41 @@ func TestClaudeMessagesRequestToOpenAIChatKeepsParallelToolResultsContiguous(t *
 	assert.Equal(t, dto.ContentTypeImageURL, parts[0].Type)
 	require.NotNil(t, parts[0].GetImageMedia())
 	assert.Equal(t, dataURL, parts[0].GetImageMedia().Url)
+}
+
+func TestClaudeMessagesRequestToOpenAIChatCacheControlStrippedUnlessOpenRouterClaude(t *testing.T) {
+	req := dto.ClaudeRequest{
+		Model:     "claude-sonnet-4-5",
+		MaxTokens: lo.ToPtr(uint(64)),
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: []dto.ClaudeMediaMessage{
+				{
+					Type:         "text",
+					Text:         lo.ToPtr("Analyze this repo."),
+					CacheControl: json.RawMessage(`{"type":"ephemeral"}`),
+				},
+			}},
+		},
+	}
+
+	standardOut, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), req, &convmeta.Values{
+		ChannelMetaAttached: true,
+		UpstreamModelName:   "deepseek-v4-1-flash-1017",
+	})
+	require.NoError(t, err)
+	standardJSON, err := json.Marshal(standardOut)
+	require.NoError(t, err)
+	assert.NotContains(t, string(standardJSON), "cache_control")
+
+	openRouterClaudeOut, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), req, &convmeta.Values{
+		ChannelMetaAttached: true,
+		UpstreamModelName:   "anthropic/claude-sonnet-4-5",
+		Options: &convmeta.Options{
+			OpenRouterDialect: true,
+		},
+	})
+	require.NoError(t, err)
+	openRouterJSON, err := json.Marshal(openRouterClaudeOut)
+	require.NoError(t, err)
+	assert.Contains(t, string(openRouterJSON), "cache_control")
 }

@@ -122,3 +122,72 @@ func mustClassify(t *testing.T, err *types.NewAPIError) BreakerEffectType {
 	effect, _ := ClassifyBreakerEffect(err)
 	return effect
 }
+
+// TestEOLGone410AutoDisablesAndPeriodicSignInQuotaStaysOnline 验证：
+//  1. 410 Gone (#436 接口地址永久关闭) 纳入确定性失效佐证，达阈值后放行自动下线；
+//  2. #42 (Daily usage limit) / #95 (Free usage limit) / #479 (只剩 0 额度，每日签到领额度)
+//     属于长冷却但可自愈的周期额度：ClassifyBreakerEffect 返回 BreakerQuota（走 300s~1800s 退避），
+//     但绝不进入不可逆自动禁用。
+func TestEOLGone410AutoDisablesAndPeriodicSignInQuotaStaysOnline(t *testing.T) {
+	newCorroborationFixture(t, 3)
+
+	t.Run("410 Gone (#436) corroborated auto-disable", func(t *testing.T) {
+		const channelID = 9305
+		defer loadbalancer.ResetCorroborationForChannel(channelID)
+
+		eolErr := newProtocolError(
+			"接口地址已更换：原地址 https://minekuai.cn/v1 已关闭",
+			types.ErrorCodeBadResponseStatusCode,
+			http.StatusGone,
+		)
+		verdict := classifyAutoDisable(channelID, eolErr)
+		assert.True(t, verdict.Disable)
+		assert.Equal(t, loadbalancer.CorroborationClassModelUnavailable, verdict.Class)
+
+		assert.False(t, ShouldDisableChannelCorroborated(channelID, "deepseek-v4-flash", eolErr))
+		assert.False(t, ShouldDisableChannelCorroborated(channelID, "deepseek-v4-flash", eolErr))
+		assert.True(t, ShouldDisableChannelCorroborated(channelID, "deepseek-v4-flash", eolErr))
+	})
+
+	t.Run("daily, free-pool, and sign-in quotas cool down via BreakerQuota without auto-disable", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			channelID int
+			err       *types.NewAPIError
+		}{
+			{
+				name:      "#42 daily usage limit exceeded",
+				channelID: 9306,
+				err: types.WithOpenAIError(types.OpenAIError{
+					Code:    "rate_limit_exceeded",
+					Message: "Daily usage limit exceeded: at most 1 pt per day (Beijing time) for this key. It resets at 00:00 Beijing time. Without redeemed credits, rate limits and quota may be adjusted",
+				}, http.StatusTooManyRequests),
+			},
+			{
+				name:      "#95 free usage limit reached",
+				channelID: 9307,
+				err: types.WithOpenAIError(types.OpenAIError{
+					Type:    "rate_limit_error",
+					Message: "Free usage limit reached. Free models work in OpenCode — download OpenCode or connect a provider",
+				}, http.StatusTooManyRequests),
+			},
+			{
+				name:      "#479 sign-in daily zero quota 401",
+				channelID: 9308,
+				err: newProtocolError(
+					"肖恩AI：该令牌只剩 0 额度，请每日签到领额度",
+					types.ErrorCodeBadResponseStatusCode,
+					http.StatusUnauthorized,
+				),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				defer loadbalancer.ResetCorroborationForChannel(tc.channelID)
+				assert.Equal(t, BreakerQuota, mustClassify(t, tc.err))
+				assertNeverDisables(t, tc.channelID, "deepseek-v4-flash", tc.err, tc.name)
+			})
+		}
+	})
+}

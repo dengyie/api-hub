@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/constant"
 	"github.com/dengyie/apihub/loadbalancer"
 	relaycommon "github.com/dengyie/apihub/relay/common"
@@ -250,4 +251,43 @@ func TestOaiStreamHandler_LastFrameErrorDelivered(t *testing.T) {
 	assert.Contains(t, output, `"upstream_error"`, "末帧错误帧必须清洗后送达客户端")
 	assert.Contains(t, output, "upstream exploded mid-answer", "message 必须原样保留")
 	assert.Contains(t, output, `"content":"partial answer"`, "错误前的正文必须已送达")
+}
+
+// 即便前置 PING 心跳已写出导致 c.Writer.Written()==true，只要尚未交付任何可见正文
+// （ReceivedVisibleContentBytes == 0），遇到无法解析的坏帧也必须立刻终止并保留重试资格，
+// 绝不能写出 data: [DONE] 并按全额 prompt 计费。
+func TestOaiStreamHandler_PingWrittenWithMalformedFrameStopsForFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+
+	_, err := c.Writer.Write([]byte(": PING\n\n"))
+	require.NoError(t, err)
+	require.True(t, c.Writer.Written())
+
+	info := &relaycommon.RelayInfo{
+		IsStream:        true,
+		OriginModelName: "deepseek-v4-flash",
+		RelayFormat:     types.RelayFormatOpenAI,
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "deepseek-v4-1-flash-1017"},
+	}
+	info.SetEstimatePromptTokens(8000)
+	common.SetContextKey(c, constant.ContextKeyRelayInfo, info)
+
+	body := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":123}}]}\n\ndata: [DONE]\n\n"
+	usage, newAPIError := OaiStreamHandler(c, info, &http.Response{
+		Body: io.NopCloser(bytes.NewReader([]byte(body))),
+	})
+
+	require.NotNil(t, newAPIError, "未交付可见内容时坏帧必须返回错误")
+	assert.Nil(t, usage, "零可见产出时绝不能按全额 prompt 计费")
+	assert.NotContains(t, w.Body.String(), "[DONE]", "失败尝试绝不能向下游输出 [DONE]")
+	decision := service.DecideRelayRetry(c, newAPIError, 3)
+	assert.Equal(t, "retry", decision.Action)
 }

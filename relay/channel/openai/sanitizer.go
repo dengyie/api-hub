@@ -113,7 +113,100 @@ func StripOpenAIParam(request *dto.GeneralOpenAIRequest, param string) {
 				request.Messages[i].Reasoning = nil
 			}
 		}
+	case "message_name":
+		// 消息级 name（Claude→OpenAI 转换给 tool 结果消息填的工具名等）。pydantic
+		// 严格模式的上游回 `messages.N.name: Extra inputs are not permitted`。
+		// 旧式 function 角色的 name 是必填语义，保留。
+		copied := false
+		for i, msg := range request.Messages {
+			if msg.Name == nil || msg.Role == "function" {
+				continue
+			}
+			if !copied {
+				messagesCopy := make([]dto.Message, len(request.Messages))
+				copy(messagesCopy, request.Messages)
+				request.Messages = messagesCopy
+				copied = true
+			}
+			request.Messages[i].Name = nil
+		}
+	case "cache_control":
+		// 内容块级 cache_control（Anthropic Prompt Caching 语义，pydantic 严格上游回
+		// `messages.N.content.M.cache_control: Extra inputs are not permitted`）。
+		copied := false
+		for i := range request.Messages {
+			cleaned, changed := stripMessageCacheControl(request.Messages[i])
+			if !changed {
+				continue
+			}
+			if !copied {
+				messagesCopy := make([]dto.Message, len(request.Messages))
+				copy(messagesCopy, request.Messages)
+				request.Messages = messagesCopy
+				copied = true
+			}
+			request.Messages[i] = cleaned
+		}
 	}
+}
+
+func stripMessageCacheControl(msg dto.Message) (dto.Message, bool) {
+	switch parts := msg.Content.(type) {
+	case []dto.MediaContent:
+		var partsCopy []dto.MediaContent
+		for j, part := range parts {
+			if part.CacheControl == nil {
+				continue
+			}
+			if partsCopy == nil {
+				partsCopy = make([]dto.MediaContent, len(parts))
+				copy(partsCopy, parts)
+			}
+			partsCopy[j].CacheControl = nil
+		}
+		if partsCopy == nil {
+			return msg, false
+		}
+		msg.SetMediaContent(partsCopy)
+		return msg, true
+	case []any:
+		var partsCopy []any
+		for j, item := range parts {
+			switch part := item.(type) {
+			case dto.MediaContent:
+				if part.CacheControl == nil {
+					continue
+				}
+				if partsCopy == nil {
+					partsCopy = make([]any, len(parts))
+					copy(partsCopy, parts)
+				}
+				part.CacheControl = nil
+				partsCopy[j] = part
+			case map[string]any:
+				if _, has := part["cache_control"]; !has {
+					continue
+				}
+				if partsCopy == nil {
+					partsCopy = make([]any, len(parts))
+					copy(partsCopy, parts)
+				}
+				cleanedMap := make(map[string]any, len(part))
+				for k, v := range part {
+					if k != "cache_control" {
+						cleanedMap[k] = v
+					}
+				}
+				partsCopy[j] = cleanedMap
+			}
+		}
+		if partsCopy == nil {
+			return msg, false
+		}
+		msg.Content = partsCopy
+		return msg, true
+	}
+	return msg, false
 }
 
 // StripUnsupportedParams 执行渠道与模型维度的参数裁剪。

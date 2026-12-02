@@ -104,11 +104,42 @@ func attachOpenAIChatRequest(request any, set Set) (any, []types.ConversionDiagn
 	}
 
 	normalizedChoice, allowedChoiceDiagnostics := narrowAllowedFunctionChoice(openAIChatCustomToolChoice(set.Choice, customTools), types.RelayFormatOpenAI)
-	choice, choiceDiagnostics := encodeOpenAIChatChoice(normalizedChoice)
-	target.ToolChoice = choice
-	target.ParallelTooCalls = set.ParallelAllowed
 	diagnostics = append(diagnostics, allowedChoiceDiagnostics...)
-	diagnostics = append(diagnostics, choiceDiagnostics...)
+	if len(target.Tools) > 0 {
+		choice, choiceDiagnostics := encodeOpenAIChatChoice(normalizedChoice)
+		target.ToolChoice = choice
+		target.ParallelTooCalls = set.ParallelAllowed
+		diagnostics = append(diagnostics, choiceDiagnostics...)
+	} else {
+		// OpenAI Chat Completions and strict vLLM/SGLang upstreams reject
+		// tool_choice / parallel_tool_calls when tools is empty (e.g., when
+		// Claude hosted web_search mapped only to web_search_options).
+		target.ToolChoice = nil
+		target.ParallelTooCalls = nil
+		if normalizedChoice != nil {
+			switch normalizedChoice.Mode {
+			case ChoiceAuto:
+				// Redundant "auto" with no function tools is silently omitted.
+			case ChoiceNone:
+				target.WebSearchOptions = nil
+			case ChoiceNamed:
+				if normalizedChoice.Kind == KindWebSearch {
+					_, choiceDiagnostics := encodeOpenAIChatChoice(normalizedChoice)
+					diagnostics = append(diagnostics, choiceDiagnostics...)
+				} else {
+					diagnostics = append(diagnostics, semanticLoss("tool_choice", "unsupported_tool_choice", "Chat Completions cannot emit tool_choice when no function tools are present"))
+				}
+			case ChoiceRequired:
+				if target.WebSearchOptions != nil {
+					diagnostics = append(diagnostics, presentationLoss("tool_choice", "implicit_search_choice", "Chat Completions expresses hosted search through web_search_options instead of tool_choice"))
+				} else {
+					diagnostics = append(diagnostics, semanticLoss("tool_choice", "unsupported_tool_choice", "Chat Completions cannot emit tool_choice when no function tools are present"))
+				}
+			default:
+				diagnostics = append(diagnostics, semanticLoss("tool_choice", "unsupported_tool_choice", "Chat Completions cannot emit tool_choice when no function tools are present"))
+			}
+		}
+	}
 	diagnostics = append(diagnostics, unsupportedHostedHistoryDiagnostics(types.RelayFormatOpenAI, set.History)...)
 	return target, diagnostics, nil
 }

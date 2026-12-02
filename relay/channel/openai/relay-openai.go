@@ -52,10 +52,19 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	// 智能负载：首字节前 TTFT 超时返回可重试错误，触发透明换渠道（客户端无感知）
 	if streamErr := helper.ToNewAPIError(helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		data = NormalizeStreamFrame(data)
+		// 提交门槛以「是否已写入且交付可见正文」为准，与 service.isStreamContentCommitted 同源：
+		// `: PING` 心跳或 holdPrefixTimeout (2s) 放行的 role 结构帧都会让 c.Writer.Written()
+		// 变为 true，但客户端尚未收到任何可见内容，仍处于可透明换渠道窗口；此时遇错误或哨兵
+		// 必须 sr.Stop(err) 终止，否则会发出 [DONE] 并按全额 prompt 计费。
+		// 必须每次现场求值，绝不能在 HandleStreamFormat(lastStreamData) 之前缓存：
+		// 本帧可能正好通过 HandleStreamFormat 提交上一帧的可见正文。
+		isStreamUncommitted := func() bool {
+			return c != nil && c.Writer != nil && (!c.Writer.Written() || info == nil || info.ReceivedVisibleContentBytes == 0)
+		}
 		// 流式哨兵检测：哨兵 chunk 同样以数据帧送达（id 含 freeipblk/freeblock）。
 		// 不拦截会把固定拦截文案当助手回复透传给客户端并照常计费。仅在尚未向客户
-		// 端下发任何数据帧时判定（此时中断无计费副作用），命中即终止走 failover。
-		if c != nil && c.Writer != nil && !c.Writer.Written() && info.ReceivedVisibleContentBytes == 0 {
+		// 端交付可见内容时判定（此时中断无计费副作用），命中即终止走 failover。
+		if c != nil && c.Writer != nil && (info == nil || info.ReceivedVisibleContentBytes == 0) {
 			if sentinelText := streamSentinelText(data); sentinelText != "" {
 				logger.LogWarn(c, "upstream anti-probe sentinel detected in stream, aborting: %s", sentinelText)
 				sr.Stop(types.NewOpenAIError(fmt.Errorf("上游反滥用哨兵拦截: %s", sentinelText), types.ErrorCodeUpstreamSentinelBlocked, http.StatusBadGateway))
@@ -65,7 +74,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		if lastStreamData != "" {
 			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 				common.SysLog("error handling stream format: " + err.Error())
-				if c != nil && c.Writer != nil && !c.Writer.Written() {
+				if isStreamUncommitted() {
 					sr.Stop(err)
 					return
 				}
@@ -81,7 +90,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
 			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
 				logger.LogError(c, "error processing stream token data: "+err.Error())
-				if c != nil && c.Writer != nil && !c.Writer.Written() {
+				if isStreamUncommitted() {
 					sr.Stop(err)
 					return
 				}

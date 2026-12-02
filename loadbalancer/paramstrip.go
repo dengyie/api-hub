@@ -377,6 +377,23 @@ var (
 	//   reExtraFieldsLast 用贪婪匹配精准截取括号前最后一个标识符，彻底防止误抓 body/messages 前缀。
 	//   reExtraFieldsBracket 兜底单元素或缺少右括号的边界情况。
 
+	reExtraInputsTopLevel = regexp.MustCompile(`(?i)(?:^|[^.\w])(?:body\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*extra inputs are not permitted`)
+	// ↑ thinking: Extra inputs are not permitted
+	//   pydantic v2 的措辞（v1 是上面的 "extra fields not permitted"），中转站把
+	//   loc 用点号拼成路径前缀。生产实测渠道 #477（2026-12-01～02）37 次 400，
+	//   旧判据只认 v1 措辞，于是从未学到裁剪，每个带 thinking 的 deepseek 请求都
+	//   被原样打回客户端。只认**顶层**字段：标识符前面不能是点号——
+	//   `messages.4.name: Extra inputs…` 的 name 是消息内字段，裁顶层同名参数
+	//   毫无意义，交给 reExtraInputsMessageField。
+
+	reExtraInputsMessageField = regexp.MustCompile(`(?i)(?:^|[^.\w])messages\.\d+\.([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*extra inputs are not permitted`)
+	// ↑ messages.4.name: Extra inputs are not permitted（同渠道 #477，10 次）。
+	//   消息内字段只认能在出站侧逐条清掉的那几个（见 messageFieldStripParams）。
+
+	reExtraInputsContentPartField = regexp.MustCompile(`(?i)(?:^|[^.\w])messages\.\d+\.content\.\d+\.([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*extra inputs are not permitted`)
+	// ↑ messages.3.content.0.cache_control: Extra inputs are not permitted（#477）。
+	//   内容块内字段只认能在出站侧逐块清掉的那几个（见 messageFieldStripParams）。
+
 	reReasoningEffortLevel = regexp.MustCompile(`(?i)level\s+["']?[a-zA-Z0-9_]+["']?\s+(?:is\s+)?not supported`)
 	// ↑ level "max" not supported（reasoning_effort 等级措辞）。
 	//   提为包级变量：原先在 IsParamNotSupportedError 里每次调用都重新编译。
@@ -397,6 +414,29 @@ var unsupportedParamPatterns = []*regexp.Regexp{
 	reParamNotSupportedBare,
 	reExtraFieldsLast,
 	reExtraFieldsBracket,
+	reExtraInputsTopLevel,
+}
+
+// messageFieldStripParams 把「消息内字段被上游拒收」映射到出站侧可裁剪的参数名
+// （relay/channel/openai.StripOpenAIParam 负责逐条消息清掉）。不在表里的字段
+// 不学习：裁不掉的规则只会让人误以为它生效了。
+var messageFieldStripParams = map[string]string{
+	"name":              "message_name",
+	"reasoning_content": "reasoning_content",
+	"reasoning":         "reasoning_content",
+	"cache_control":     "cache_control",
+}
+
+// matchMessageFieldExtraInputs 识别 pydantic v2 对消息内或内容块内字段的拒收。
+func matchMessageFieldExtraInputs(msg string) (string, bool) {
+	for _, re := range []*regexp.Regexp{reExtraInputsMessageField, reExtraInputsContentPartField} {
+		if m := re.FindStringSubmatch(msg); m != nil {
+			if param, ok := messageFieldStripParams[strings.ToLower(m[1])]; ok {
+				return param, true
+			}
+		}
+	}
+	return "", false
 }
 
 // unsupportedParamPatternsStrict 是「报文里明确点名了某个参数」的措辞子集，
@@ -420,6 +460,7 @@ var unsupportedParamPatternsStrict = []*regexp.Regexp{
 	reParamInvalidQuoted,
 	reExtraFieldsLast,
 	reExtraFieldsBracket,
+	reExtraInputsTopLevel,
 }
 
 // matchParamPatterns 依次跑一组模式，返回第一个命中的规范化参数名。
@@ -509,6 +550,9 @@ func IsParamNotSupportedError(err *types.NewAPIError) (string, bool) {
 		if param, ok := matchParamPatterns(msg, unsupportedParamPatterns); ok {
 			return param, true
 		}
+		if param, ok := matchMessageFieldExtraInputs(msg); ok {
+			return param, true
+		}
 		// 特殊识别非标准报文格式中的 reasoning_content / reasoning 不支持错误（如 messages.1.reasoning_content: extra fields not permitted）：
 		if strings.Contains(msgLower, "reasoning_content") &&
 			(strings.Contains(msgLower, "not supported") ||
@@ -546,6 +590,9 @@ func IsParamNotSupportedError(err *types.NewAPIError) (string, bool) {
 		return "reasoning_effort", true
 	}
 	if param, ok := matchParamPatterns(msg, unsupportedParamPatternsStrict); ok {
+		return param, true
+	}
+	if param, ok := matchMessageFieldExtraInputs(msg); ok {
 		return param, true
 	}
 	if strings.Contains(msgLower, "reasoning_content") &&

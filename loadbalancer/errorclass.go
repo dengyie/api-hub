@@ -74,6 +74,40 @@ func CurfewEndTime(now time.Time) time.Time {
 	return end
 }
 
+// hasSubMinuteOrConcurrencySignal 识别属于瞬时秒/分钟级频次或并发槽位限制的措辞，
+// 这类错误即使附带 quota 字眼也会在几秒至数十秒内自愈，不得升级为长周期配额冷却。
+func hasSubMinuteOrConcurrencySignal(msg string) bool {
+	return strings.Contains(msg, "并发请求数限制") ||
+		strings.Contains(msg, "最多同时处理") ||
+		strings.Contains(msg, "请求数限制") ||
+		strings.Contains(msg, "总请求数限制") ||
+		rateLimitUnitRe.MatchString(msg) ||
+		strings.Contains(msg, "超额临时冻结") ||
+		// 渠道 #377 生产实测：503 "当前并发已满（合法性 2/2），请稍后重试"。
+		// 这是**并发槽位瞬时打满**，与账号额度无关，几秒内即自愈。
+		strings.Contains(msg, "并发已满") ||
+		strings.Contains(msg, "并发数已满") ||
+		strings.Contains(msg, "concurrency limit") ||
+		strings.Contains(msg, "concurrent request limit") ||
+		strings.Contains(msg, "too many concurrent")
+}
+
+// hasExplicitPeriodicOrDepletedQuotaMessage 识别明确的日/免费池配额耗尽与零余额文案。
+// 生产中 #42 / #95 常返回 HTTP 429 并附带泛化的 type="rate_limit_error"、
+// code="rate_limit_exceeded" 或页脚 "rate limits and quota may be adjusted"，
+// 若不优先识别会被当成 15s~30s 限流反复唤醒烧光重试预算。
+// 注意：保留 #394 的 "shared daily limit" 由外层 SelfHealingQuotaCooldownSeconds / 429 路径处理。
+func hasExplicitPeriodicOrDepletedQuotaMessage(msg string) bool {
+	return strings.Contains(msg, "daily usage limit exceeded") ||
+		strings.Contains(msg, "free usage limit reached") ||
+		strings.Contains(msg, "free_daily_limit_exceeded") ||
+		strings.Contains(msg, "exceeded your current quota for the day") ||
+		strings.Contains(msg, "只剩 0 额度") ||
+		strings.Contains(msg, "只剩0额度") ||
+		strings.Contains(msg, "今日可用额度不足") ||
+		strings.Contains(msg, "已达到周期限制")
+}
+
 // hasExplicitRateLimitSignal 识别报文中是否包含明确的瞬时限流信号（如 TPM/RPM、并发限制、频次限制等）。
 // 很多聚合中继站（如 CPA/One-API）在包装上游 429 时，会将 code 错配或泛化为 "insufficient_quota"。
 // 若报文内容明确说明是 TPM/RPM 或频次限流，绝不能按永久额度耗尽处理。
@@ -82,24 +116,10 @@ func hasExplicitRateLimitSignal(err *types.NewAPIError) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "并发请求数限制") ||
-		strings.Contains(msg, "最多同时处理") ||
-		strings.Contains(msg, "请求数限制") ||
-		strings.Contains(msg, "总请求数限制") ||
-		rateLimitUnitRe.MatchString(msg) ||
+	if hasSubMinuteOrConcurrencySignal(msg) ||
 		strings.Contains(msg, "rate limit") ||
 		strings.Contains(msg, "rate_limit") ||
-		strings.Contains(msg, "too many requests") ||
-		strings.Contains(msg, "超额临时冻结") ||
-		// 渠道 #377 生产实测：503 "当前并发已满（合法性 2/2），请稍后重试"。
-		// 这是**并发槽位瞬时打满**，与账号额度无关，几秒内即自愈。
-		// 不认它就会被 IsUpstreamRelayError 当成渠道故障熔 1800s，
-		// 并让自动禁用判据把它当凭据失效收集佐证。
-		strings.Contains(msg, "并发已满") ||
-		strings.Contains(msg, "并发数已满") ||
-		strings.Contains(msg, "concurrency limit") ||
-		strings.Contains(msg, "concurrent request limit") ||
-		strings.Contains(msg, "too many concurrent") {
+		strings.Contains(msg, "too many requests") {
 		return true
 	}
 	if code, typeStr, message, ok := openAIErrorFields(err.RelayError); ok {
@@ -132,13 +152,16 @@ func IsUpstreamQuotaError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
+	msg := strings.ToLower(err.Error())
+	if !hasSubMinuteOrConcurrencySignal(msg) && hasExplicitPeriodicOrDepletedQuotaMessage(msg) {
+		return true
+	}
 	// 如果上游错误明确包含 TPM/RPM 限流、并发超限或频次超限等瞬时限流信号，
 	// 即使带有 quota 字眼或 code 为 "insufficient_quota"（常见于 CPA/One-API 聚合站包装 429 时的通用 code 错配），
 	// 也必须归为限流而非额度耗尽（限流仅需短冷却 30s 且会自动恢复，额度耗尽则会长时间熔断 1800s 甚至误导客户端判定为用户账户欠费）。
 	if hasExplicitRateLimitSignal(err) {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "credit insufficient balance") ||
 		strings.Contains(msg, "insufficient_user_quota") ||
 		strings.Contains(msg, "insufficient_quota") ||
@@ -540,6 +563,7 @@ func IsUpstreamRelayError(err *types.NewAPIError) bool {
 		strings.Contains(msg, "unknown provider for model") ||
 		strings.Contains(msg, "no available channel for model") ||
 		strings.Contains(msg, "no available channel") ||
+		strings.Contains(msg, "no available model instance") ||
 		strings.Contains(msg, "无可用渠道") ||
 		strings.Contains(msg, "暂无可用渠道") ||
 		strings.Contains(msg, "所有渠道均不可用") ||
@@ -875,6 +899,8 @@ func IsSelfHealingQuotaError(err *types.NewAPIError) bool {
 		strings.Contains(msg, "七天额度") ||
 		strings.Contains(msg, "今日可用额度不足") ||
 		strings.Contains(msg, "已达到周期限制") ||
+		strings.Contains(msg, "每日签到") ||
+		strings.Contains(msg, "签到领额度") ||
 		strings.Contains(msg, "monthly quota") ||
 		strings.Contains(msg, "免费模型") ||
 		strings.Contains(msg, "throttling.burstrate") ||
@@ -985,6 +1011,7 @@ func IsRoutingExhaustedError(err *types.NewAPIError) bool {
 	// 「当前分组 X 下对于模型 Y 无可用渠道」，只认英文会把它们当成渠道故障禁用。
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "no available channel for model") ||
+		strings.Contains(msg, "no available model instance") ||
 		strings.Contains(msg, "无可用渠道") ||
 		strings.Contains(msg, "無可用管道")
 }

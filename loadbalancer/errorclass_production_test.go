@@ -303,3 +303,32 @@ func TestIsUpstreamSubscriptionInvalidError(t *testing.T) {
 	assert.False(t, IsUpstreamSubscriptionInvalidError(permOnly),
 		"TokenPlan 不支持≠订阅过期：前者可能是模型映射配置问题，不进自动禁用")
 }
+
+// TestPeriodicQuota429AndGroupExhaustedProduction 覆盖 DeepSeek 故障实证：
+//   - #42 (429 + code=rate_limit_exceeded + "rate limits and quota may be adjusted" 页脚)
+//   - #95 (429 + type=rate_limit_error + "Free usage limit reached...")
+//   - #65 (400 + "matched user group has no available model instance")
+//
+// 日额度与免费池耗尽不得因泛化的 rate_limit 包装而降级为 15s~30s 限流短冷却；
+// 明确含 rpm/tpm 的瞬时限流仍由 TestIsUpstreamRateLimitError 守卫归 RateLimit。
+func TestPeriodicQuota429AndGroupExhaustedProduction(t *testing.T) {
+	ch42 := types.WithOpenAIError(types.OpenAIError{
+		Code:    "rate_limit_exceeded",
+		Message: "Daily usage limit exceeded: at most 1 pt per day (Beijing time) for this key. It resets at 00:00 Beijing time. Without redeemed credits, rate limits and quota may be adjusted",
+	}, http.StatusTooManyRequests)
+	assert.True(t, IsUpstreamQuotaError(ch42), "#42 日额度耗尽应走 Quota 长退避")
+	assert.False(t, IsUpstreamRateLimitError(ch42), "#42 不得因页脚与泛化 code 误落 30s 限流")
+	assert.True(t, IsSelfHealingQuotaError(ch42), "#42 到点自愈不得触发永久禁用")
+
+	ch95 := types.WithOpenAIError(types.OpenAIError{
+		Type:    "rate_limit_error",
+		Message: "Free usage limit reached. Free models work in OpenCode — download OpenCode or connect a provider",
+	}, http.StatusTooManyRequests)
+	assert.True(t, IsUpstreamQuotaError(ch95), "#95 免费额度耗尽应走 Quota 长退避")
+	assert.False(t, IsUpstreamRateLimitError(ch95), "#95 不得因泛化 type 误落 15s 限流")
+	assert.True(t, IsSelfHealingQuotaError(ch95), "#95 周期免费额度不得触发永久禁用")
+
+	ch65 := newTextError("matched user group has no available model instance", http.StatusBadRequest)
+	assert.True(t, IsRoutingExhaustedError(ch65), "#65 分组无可用实例应豁免不可逆禁用")
+	assert.True(t, IsUpstreamRelayError(ch65), "#65 应触发换渠道重试与模型级熔断")
+}
