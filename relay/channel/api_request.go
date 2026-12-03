@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -430,7 +431,7 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	applyUpstreamClientFingerprint(c, info, req)
 	resp, err := doRequest(c, req, info)
 	if err != nil {
-		if types.IsClientAbortedError(err) || loadbalancer.IsTTFTTimeout(err) {
+		if _, isProxyDial := loadbalancer.IsProxyDialError(err); types.IsClientAbortedError(err) || loadbalancer.IsTTFTTimeout(err) || isProxyDial {
 			return nil, err
 		}
 		return nil, fmt.Errorf("do request failed: %w", err)
@@ -470,7 +471,7 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 	applyHeaderOverrideToRequest(req, headerOverride)
 	resp, err := doRequest(c, req, info)
 	if err != nil {
-		if types.IsClientAbortedError(err) || loadbalancer.IsTTFTTimeout(err) {
+		if _, isProxyDial := loadbalancer.IsProxyDialError(err); types.IsClientAbortedError(err) || loadbalancer.IsTTFTTimeout(err) || isProxyDial {
 			return nil, err
 		}
 		return nil, fmt.Errorf("do request failed: %w", err)
@@ -522,6 +523,14 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 			statusCode = resp.StatusCode
 			if resp.Body != nil {
 				_ = resp.Body.Close()
+			}
+		} else if info != nil {
+			if proxyHost, ok := detectProxyDialFailure(info.ChannelSetting.Proxy, err); ok {
+				logger.LogError(c, "websocket proxy dial failed: "+err.Error())
+				return nil, types.NewErrorWithStatusCode(&loadbalancer.ProxyDialError{
+					ChannelID: info.GetChannelID(),
+					ProxyHost: proxyHost,
+				}, types.ErrorCodeDoRequestFailed, statusCode)
 			}
 		}
 		return nil, types.NewErrorWithStatusCode(fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err), types.ErrorCodeDoRequestFailed, statusCode)
@@ -736,6 +745,14 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			return nil, types.NewClientAbortedError(err)
 		}
 		logger.LogError(c, "do request failed: "+err.Error())
+		if info != nil {
+			if proxyHost, ok := detectProxyDialFailure(info.ChannelSetting.Proxy, err); ok {
+				return nil, types.NewError(&loadbalancer.ProxyDialError{
+					ChannelID: channelID,
+					ProxyHost: proxyHost,
+				}, types.ErrorCodeDoRequestFailed)
+			}
+		}
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}
 	if resp == nil {
@@ -807,7 +824,7 @@ func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, req
 	}
 	resp, err := doRequest(c, req, info)
 	if err != nil {
-		if types.IsClientAbortedError(err) || loadbalancer.IsTTFTTimeout(err) {
+		if _, isProxyDial := loadbalancer.IsProxyDialError(err); types.IsClientAbortedError(err) || loadbalancer.IsTTFTTimeout(err) || isProxyDial {
 			return nil, err
 		}
 		return nil, fmt.Errorf("do request failed: %w", err)
@@ -831,4 +848,35 @@ func isClientCanceled(err error, ctx context.Context) bool {
 		return true
 	}
 	return err != nil && errors.Is(err, context.Canceled)
+}
+
+// detectProxyDialFailure 检查传输层拨号失败是否发生在「连接渠道配置的前置代理」本身
+// （如 127.0.0.1:9101 / 11080 重启导致的 connection refused），而非代理已连上后的
+// 远端目标故障（例如 socks connect ...: EOF）。命中时返回代理 host:port。
+func detectProxyDialFailure(rawProxyURL string, err error) (string, bool) {
+	proxyHost := common2.ProxyEndpointKey(rawProxyURL)
+	if proxyHost == "" || err == nil {
+		return "", false
+	}
+	for cur := err; cur != nil; {
+		var opErr *net.OpError
+		if !errors.As(cur, &opErr) || opErr == nil {
+			break
+		}
+		if opErr.Op == "dial" && opErr.Addr != nil && strings.EqualFold(opErr.Addr.String(), proxyHost) {
+			return proxyHost, true
+		}
+		if opErr.Err == cur {
+			break
+		}
+		cur = opErr.Err
+	}
+	lowerErr := strings.ToLower(err.Error())
+	if strings.Contains(lowerErr, "proxyconnect tcp: dial ") ||
+		strings.Contains(lowerErr, "dial tcp "+proxyHost+":") ||
+		strings.Contains(lowerErr, "dial tcp6 "+proxyHost+":") ||
+		strings.Contains(lowerErr, "dial tcp4 "+proxyHost+":") {
+		return proxyHost, true
+	}
+	return "", false
 }

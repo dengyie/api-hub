@@ -36,5 +36,13 @@ func doRequestError(err error) *types.NewAPIError {
 			http.StatusGatewayTimeout,
 		)
 	}
+	var proxyErr *loadbalancer.ProxyDialError
+	if errors.As(err, &proxyErr) {
+		return types.NewOpenAIError(
+			proxyErr,
+			types.ErrorCodeDoRequestFailed,
+			http.StatusInternalServerError,
+		)
+	}
 	return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
 }

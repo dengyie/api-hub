@@ -216,6 +216,9 @@ func classifyAutoDisable(channelId int, err *types.NewAPIError) autoDisableVerdi
 	if loadbalancer.IsTTFTTimeout(err) {
 		return autoDisableVerdict{}
 	}
+	if _, ok := loadbalancer.IsProxyDialError(err); ok {
+		return autoDisableVerdict{}
+	}
 	// 「选不出渠道」是路由池状态，不是「这条凭据没有这个模型」。显式排除，
 	// 不依赖下面 IsUpstreamModelUnavailableError 的白名单恰好漏掉它 —— 那一层
 	// 是子串匹配，日后谁往表里补一条同措辞，就会把一条 85% 可用的渠道整条

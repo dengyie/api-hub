@@ -128,6 +128,7 @@ func executeRelayAttempt(
 	}
 
 	relayInfo.StreamStatus = nil
+	relayInfo.InterruptedStreamUsage = nil
 	// think_tag_to_reasoning 的跨帧状态机按渠道开关生效，换渠道重试不得继承上一渠道的相位
 	relayInfo.ThinkTagSplit = relaycommon.ThinkTagSplitState{}
 	// reasoning 微帧合并的缓冲同理：换渠道重试不得继承上一渠道的缓冲帧
@@ -324,7 +325,14 @@ func executeRelayAttempt(
 		lbAttempt.EndCancelled()
 	}
 
-	applyUpstreamFailureEffects(c, channel, relayInfo, lbAttempt, newAPIError)
+	if proxyHost, ok := loadbalancer.IsProxyDialError(newAPIError); ok {
+		if retryParam != nil {
+			retryParam.RecordFailedProxyHost(proxyHost)
+		}
+		logger.LogWarn(c, fmt.Sprintf("渠道 #%d 前置代理 %s 拨号不可达，豁免渠道熔断并在本请求后续重试中优先绕开同代理渠道", channel.Id, proxyHost))
+	}
+
+	applyUpstreamFailureEffectsWithRetry(c, channel, relayInfo, lbAttempt, newAPIError, decision.Action == "retry")
 
 	if failureEval.LearnedParam != "" {
 		loadbalancer.MarkParamUnsupported(channel.Id, relayInfo.OriginModelName, failureEval.LearnedParam)

@@ -378,4 +378,28 @@ func TestSessionTurnLimitAndModelUnavailableProduction(t *testing.T) {
 
 	ch386 := newTextError("WorkBuddy: 额度已用尽，请访问以下链接，购买加量包以获取更多额度", http.StatusTooManyRequests)
 	assert.True(t, IsUpstreamQuotaError(ch386))
+
+	// 2026-12-03 #382 HTTP 503 + 结构化 code=model_not_found（瞬时请求缓冲容量耗尽）
+	ch382 := types.WithOpenAIError(types.OpenAIError{
+		Code:    "model_not_found",
+		Message: "Request body buffering capacity is exhausted; retry later",
+	}, http.StatusServiceUnavailable)
+	assert.True(t, IsUpstreamCapacityError(ch382))
+	assert.True(t, IsUpstreamRateLimitError(ch382))
+	assert.False(t, IsUpstreamModelUnavailableError(ch382), "503 容量耗尽即使带 code=model_not_found 也绝不能误判为永久模型不可用")
+
+	// 任意 5xx + code=model_not_found 均不得落入永久模型不可用
+	generic503ModelNotFound := types.WithOpenAIError(types.OpenAIError{
+		Code:    "model_not_found",
+		Message: "upstream gateway overloaded",
+	}, http.StatusServiceUnavailable)
+	assert.False(t, IsUpstreamModelUnavailableError(generic503ModelNotFound))
+
+	// 2026-12-03 #445 HTTP 503 + code=group_daily_usage_authorization_unavailable
+	ch445 := types.WithOpenAIError(types.OpenAIError{
+		Code:    "group_daily_usage_authorization_unavailable",
+		Message: "The group daily usage authorization service is temporarily unavailable.",
+	}, http.StatusServiceUnavailable)
+	assert.True(t, IsUpstreamRelayError(ch445))
+	assert.False(t, IsUpstreamModelUnavailableError(ch445))
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -940,4 +941,61 @@ func TestApplyUpstreamClientFingerprint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDetectProxyDialFailure(t *testing.T) {
+	httpProxy := "http://mangoapi-ch428__type_clash_proxy:secret@127.0.0.1:9101"
+	socksProxy := "socks5://127.0.0.1:11080"
+
+	t.Run("matches http proxyconnect dial failure without leaking proxy host in NewAPIError", func(t *testing.T) {
+		rawErr := errors.New(`Post "https://free.hiyo.top/v1/chat/completions": proxyconnect tcp: dial tcp 127.0.0.1:9101: connect: connection refused`)
+		proxyHost, ok := detectProxyDialFailure(httpProxy, rawErr)
+		require.True(t, ok)
+		assert.Equal(t, "127.0.0.1:9101", proxyHost)
+
+		apiErr := types.NewError(&loadbalancer.ProxyDialError{
+			ChannelID: 428,
+			ProxyHost: proxyHost,
+		}, types.ErrorCodeDoRequestFailed)
+		assert.Equal(t, "upstream error: do request failed", apiErr.Error())
+		assert.NotContains(t, apiErr.Error(), "127.0.0.1:9101")
+		detectedHost, isProxy := loadbalancer.IsProxyDialError(apiErr)
+		assert.True(t, isProxy)
+		assert.Equal(t, "127.0.0.1:9101", detectedHost)
+	})
+
+	t.Run("matches nested socks connect dial tcp opError", func(t *testing.T) {
+		innerOp := &net.OpError{
+			Op:   "dial",
+			Net:  "tcp",
+			Addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 11080},
+			Err:  errors.New("connect: connection refused"),
+		}
+		outerOp := &net.OpError{
+			Op:  "socks connect",
+			Net: "tcp",
+			Err: innerOp,
+		}
+		proxyHost, ok := detectProxyDialFailure(socksProxy, outerOp)
+		require.True(t, ok)
+		assert.Equal(t, "127.0.0.1:11080", proxyHost)
+	})
+
+	t.Run("does not match target EOF after proxy dial succeeded", func(t *testing.T) {
+		outerOp := &net.OpError{
+			Op:  "socks connect",
+			Net: "tcp",
+			Err: io.EOF,
+		}
+		proxyHost, ok := detectProxyDialFailure(socksProxy, outerOp)
+		assert.False(t, ok)
+		assert.Empty(t, proxyHost)
+	})
+
+	t.Run("does not match direct upstream connection failure without proxy", func(t *testing.T) {
+		rawErr := errors.New(`Post "https://free.hiyo.top/v1/chat/completions": EOF`)
+		proxyHost, ok := detectProxyDialFailure("", rawErr)
+		assert.False(t, ok)
+		assert.Empty(t, proxyHost)
+	})
 }

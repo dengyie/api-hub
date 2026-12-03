@@ -61,6 +61,10 @@ func ClassifyBreakerEffect(err *types.NewAPIError) (BreakerEffectType, time.Time
 	if err == nil {
 		return BreakerNone, time.Time{}
 	}
+	// 前置/本地代理自身拨号不可达时，请求未触达上游渠道，不得熔断健康渠道。
+	if _, ok := loadbalancer.IsProxyDialError(err); ok {
+		return BreakerNone, time.Time{}
+	}
 	// 智能负载：参数不支持（无论是 400、422、5xx 还是流中断 502 返回）属于请求形状问题，
 	// 换渠道/裁剪参数即可自愈，绝不计入渠道故障熔断。
 	if _, ok := loadbalancer.IsParamNotSupportedError(err); ok {
@@ -203,6 +207,7 @@ func EvaluateRelayFailure(c *gin.Context, err *types.NewAPIError, retryTimes int
 	decision.IsPreStreamNonTTFT = err.StatusCode != 400 &&
 		!loadbalancer.IsUpstreamSessionTurnLimitError(err) &&
 		!loadbalancer.IsTTFTTimeout(err) &&
+		!isProxyDialErr(err) &&
 		!loadbalancer.IsEmptyStream(err) &&
 		!loadbalancer.IsEmptyStreamBudget(err) &&
 		!loadbalancer.IsStreamBroken(err) &&
@@ -210,6 +215,11 @@ func EvaluateRelayFailure(c *gin.Context, err *types.NewAPIError, retryTimes int
 		!types.IsClientAbortedError(err)
 
 	return decision
+}
+
+func isProxyDialErr(err *types.NewAPIError) bool {
+	_, ok := loadbalancer.IsProxyDialError(err)
+	return ok
 }
 
 // DecideTaskRetry is the single retry decision for task submissions.
@@ -406,6 +416,9 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	// 渠道重试，无限循环在只有一个渠道的分组上。
 	if loadbalancer.IsTTFTTimeout(err) {
 		return PolicyDecision{Action: "retry", Reason: "ttft_timeout", Source: "loadbalancer"}
+	}
+	if _, ok := loadbalancer.IsProxyDialError(err); ok {
+		return PolicyDecision{Action: "retry", Reason: "proxy_dial_failed", Source: "loadbalancer"}
 	}
 	// 其余 "channel:" 前缀错误（模型映射失效、参数/请求头覆写非法、密钥无效、
 	// AWS 客户端错误等）：换渠道重试。上面的 skipRetry 与预算闸门对它们同样有效。

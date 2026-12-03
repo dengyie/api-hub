@@ -110,6 +110,32 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	return a.usage
 }
 
+// HasBillableOutput reports whether the stream produced generated output
+// (text/tool deltas, completed built-in/image calls, visible delivered bytes, or
+// explicit non-zero upstream usage) before interruption. Structural lifecycle
+// events alone (response.created / response.in_progress) must not trigger
+// interrupted-stream settlement.
+func (a *ResponsesUsageAccumulator) HasBillableOutput() bool {
+	if a == nil {
+		return false
+	}
+	if a.outputText.Len() > 0 || a.imageCounter.Count() > 0 ||
+		a.usage.PromptTokens > 0 || a.usage.CompletionTokens > 0 || a.usage.TotalTokens > 0 {
+		return true
+	}
+	if a.info != nil && a.info.ReceivedVisibleContentBytes > 0 {
+		return true
+	}
+	if a.info != nil && a.info.ResponsesUsageInfo != nil {
+		for _, tool := range a.info.ResponsesUsageInfo.BuiltInTools {
+			if tool != nil && tool.CallCount > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ObserveResponsesOutcome records the protocol outcome of one Responses event
 // on the stream status for health classification. Only codes and types are
 // kept; messages never leave the event.

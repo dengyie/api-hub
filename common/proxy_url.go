@@ -75,3 +75,32 @@ func parseProxyURL(rawProxyURL string, allowLegacySuffix bool) (*url.URL, bool, 
 
 	return parsedURL, legacySuffixStripped, nil
 }
+
+// ProxyEndpointKey extracts normalized "host:port" from a configured proxy URL so
+// runtime transport checks and retry routing can match sibling channels sharing the
+// same local/upstream proxy daemon without exposing embedded proxy credentials.
+func ProxyEndpointKey(rawProxyURL string) string {
+	parsedURL, _, err := ParseProxyURLRuntime(rawProxyURL)
+	if err != nil || parsedURL == nil {
+		return ""
+	}
+	host := strings.ToLower(parsedURL.Hostname())
+	if host == "" {
+		return ""
+	}
+	port := parsedURL.Port()
+	if port == "" {
+		switch parsedURL.Scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		}
+	}
+	if port == "" {
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}

@@ -242,11 +242,12 @@ func TestBreakerTripChainYieldsToThresholdTrip(t *testing.T) {
 // 将渠道已累积的连续失败计数与递增退避倍数清零（洗白）。
 func TestBreakerNonHardFailureDoesNotResetBreakerCounters(t *testing.T) {
 	ch := 7795
+	prevPolicy := loadbalancer.GetPolicy()
 	p := breakerTripTestPolicy()
 	p.Default.Breaker.FailureThreshold = 3
 	loadbalancer.SetPolicy(p)
 	t.Cleanup(func() {
-		loadbalancer.SetPolicy(breakerTripTestPolicy())
+		loadbalancer.SetPolicy(prevPolicy)
 		loadbalancer.GlobalTracker().ResetChannelBreakers(ch)
 	})
 
@@ -372,4 +373,34 @@ func TestBreakerTripChainDisabledPolicyDoesNotClaimTrip(t *testing.T) {
 	assert.Contains(t, f.logs.String(), "熔断未启用", "降级态必须在日志里显式可见")
 	ok, _ := loadbalancer.GlobalTracker().IsAvailable(channelID, f.info.OriginModelName)
 	assert.True(t, ok, "策略未启用时不得有任何隔离")
+}
+
+func TestBreakerStreamBrokenLogReflectsWillRetry(t *testing.T) {
+	t.Run("willRetry true logs retry trigger", func(t *testing.T) {
+		f := newBreakerTripFixture(t, 7806)
+		f.captureLogs(t)
+		err := types.NewErrorWithStatusCode(&loadbalancer.StreamBrokenError{
+			ChannelID: f.channel.Id,
+			Reason:    "reason=eof",
+		}, types.ErrorCodeBadResponseBody, 502)
+
+		applyUpstreamFailureEffectsWithRetry(f.c, f.channel, f.info, f.attempt, err, true)
+
+		assert.Contains(t, f.logs.String(), "已立即熔断并触发重试")
+		assert.NotContains(t, f.logs.String(), "已立即熔断（不触发重试）")
+	})
+
+	t.Run("willRetry false logs non-retry truncation", func(t *testing.T) {
+		f := newBreakerTripFixture(t, 7807)
+		f.captureLogs(t)
+		err := types.NewErrorWithStatusCode(&loadbalancer.StreamBrokenError{
+			ChannelID: f.channel.Id,
+			Reason:    "reason=eof soft_errors=1",
+		}, types.ErrorCodeBadResponseBody, 502)
+
+		applyUpstreamFailureEffectsWithRetry(f.c, f.channel, f.info, f.attempt, err, false)
+
+		assert.Contains(t, f.logs.String(), "已立即熔断（不触发重试）")
+		assert.NotContains(t, f.logs.String(), "已立即熔断并触发重试")
+	})
 }

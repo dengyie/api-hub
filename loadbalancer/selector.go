@@ -98,6 +98,31 @@ func (e *StreamBrokenError) Unwrap() error {
 	return e.Err
 }
 
+// ProxyDialError 表示网关连接渠道配置的前置/本地代理（如 127.0.0.1:9101 / 11080）
+// 本身拨号失败，请求尚未触达上游渠道或鉴权。Error() 返回通用脱敏文案，避免向
+// 客户端暴露内网代理地址。
+type ProxyDialError struct {
+	ChannelID int
+	ProxyHost string
+}
+
+func (e *ProxyDialError) Error() string {
+	return "upstream error: do request failed"
+}
+
+// IsProxyDialError 判断错误是否为前置/本地代理拨号失败（支持从 NewAPIError 中解包），
+// 并返回规范化后的代理 host:port。
+func IsProxyDialError(err error) (string, bool) {
+	if err == nil {
+		return "", false
+	}
+	var proxyErr *ProxyDialError
+	if errors.As(err, &proxyErr) && proxyErr != nil {
+		return proxyErr.ProxyHost, true
+	}
+	return "", false
+}
+
 // IsStreamBroken 判断是否为流中断错误（支持从 NewAPIError 中解包）
 func IsStreamBroken(err error) bool {
 	if err == nil {

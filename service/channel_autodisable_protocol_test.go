@@ -239,4 +239,37 @@ func TestSessionTurnLimitGroupUnavailableAndPlanMissingAutoDisableContract(t *te
 		assert.False(t, ShouldDisableChannelCorroborated(channelID, "hy4-flash", err480))
 		assert.True(t, ShouldDisableChannelCorroborated(channelID, "hy4-flash", err480))
 	})
+
+	t.Run("#382 503 buffering capacity exhausted with model_not_found and #445 auth unavailable never auto-disable", func(t *testing.T) {
+		const ch382, ch503, ch445 = 9313, 9314, 9315
+		defer loadbalancer.ResetCorroborationForChannel(ch382)
+		defer loadbalancer.ResetCorroborationForChannel(ch503)
+		defer loadbalancer.ResetCorroborationForChannel(ch445)
+
+		err382 := types.WithOpenAIError(types.OpenAIError{
+			Code:    "model_not_found",
+			Message: "Request body buffering capacity is exhausted; retry later",
+		}, http.StatusServiceUnavailable)
+		assertNeverDisables(t, ch382, "gpt-6.1-sol", err382, "#382 503 容量耗尽即使带 model_not_found 也绝不触发自动禁用")
+
+		err503Generic := types.WithOpenAIError(types.OpenAIError{
+			Code:    "model_not_found",
+			Message: "upstream gateway overloaded",
+		}, http.StatusServiceUnavailable)
+		assertNeverDisables(t, ch503, "gpt-6.1-sol", err503Generic, "5xx 携带 model_not_found 不得触发不可逆自动禁用")
+
+		err445 := types.WithOpenAIError(types.OpenAIError{
+			Code:    "group_daily_usage_authorization_unavailable",
+			Message: "The group daily usage authorization service is temporarily unavailable.",
+		}, http.StatusServiceUnavailable)
+		assertNeverDisables(t, ch445, "gpt-6.1-sol", err445, "#445 瞬时授权服务不可用不得触发自动禁用")
+
+		const chProxy = 9316
+		defer loadbalancer.ResetCorroborationForChannel(chProxy)
+		errProxy := types.NewError(&loadbalancer.ProxyDialError{
+			ChannelID: chProxy,
+			ProxyHost: "127.0.0.1:9101",
+		}, types.ErrorCodeDoRequestFailed)
+		assertNeverDisables(t, chProxy, "deepseek-v4-pro", errProxy, "前置本地代理拨号失败不得触发上游渠道自动禁用")
+	})
 }

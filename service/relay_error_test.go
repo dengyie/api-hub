@@ -781,4 +781,41 @@ func TestContextualReasoningHydrationOpaque400(t *testing.T) {
 		assert.Equal(t, "model_unavailable_retry", decision.PolicyDecision.Reason)
 		assert.Equal(t, BreakerModelUnavailable, decision.BreakerEffect)
 	})
+
+	t.Run("#382 503 buffering capacity exhausted with code model_not_found routes to BreakerRateLimit", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		err := types.WithOpenAIError(types.OpenAIError{
+			Code:    "model_not_found",
+			Message: "Request body buffering capacity is exhausted; retry later",
+		}, http.StatusServiceUnavailable)
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, "retry", decision.PolicyDecision.Action)
+		assert.Equal(t, "upstream_rate_limited", decision.PolicyDecision.Reason)
+		assert.Equal(t, BreakerRateLimit, decision.BreakerEffect)
+	})
+
+	t.Run("#445 503 group_daily_usage_authorization_unavailable retries via upstream_relay_error", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		err := types.WithOpenAIError(types.OpenAIError{
+			Code:    "group_daily_usage_authorization_unavailable",
+			Message: "The group daily usage authorization service is temporarily unavailable.",
+		}, http.StatusServiceUnavailable)
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, "retry", decision.PolicyDecision.Action)
+		assert.Equal(t, BreakerRelay, decision.BreakerEffect)
+	})
+
+	t.Run("local proxy dial failure retries without tripping upstream channel breaker", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		err := types.NewError(&loadbalancer.ProxyDialError{
+			ChannelID: 428,
+			ProxyHost: "127.0.0.1:9101",
+		}, types.ErrorCodeDoRequestFailed)
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, "retry", decision.PolicyDecision.Action)
+		assert.Equal(t, "proxy_dial_failed", decision.PolicyDecision.Reason)
+		assert.Equal(t, BreakerNone, decision.BreakerEffect)
+		assert.False(t, decision.IsPreStreamNonTTFT)
+		assert.False(t, loadbalancer.IsUpstreamRelayError(err))
+	})
 }

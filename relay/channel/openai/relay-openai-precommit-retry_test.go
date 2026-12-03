@@ -291,3 +291,38 @@ func TestOaiStreamHandler_PingWrittenWithMalformedFrameStopsForFailover(t *testi
 	decision := service.DecideRelayRetry(c, newAPIError, 3)
 	assert.Equal(t, "retry", decision.Action)
 }
+
+func TestOaiStreamHandler_MidStreamErrorWithDoneSkipsFakeDoneFrame(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "deepseek-v4-flash",
+		RelayFormat:     types.RelayFormatOpenAI,
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "deepseek-v4-1-flash-1017"},
+	}
+
+	body := strings.Join([]string{
+		`data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"partial answer"}}]}`,
+		`data: {"error":{"message":"Unknown error","type":"server_error"}}`,
+		`data: [DONE]`,
+	}, "\n\n") + "\n\n"
+
+	_, _ = OaiStreamHandler(c, info, &http.Response{
+		Body: io.NopCloser(bytes.NewReader([]byte(body))),
+	})
+
+	output := w.Body.String()
+	assert.Contains(t, output, `"content":"partial answer"`)
+	assert.Contains(t, output, "Unknown error")
+	assert.NotContains(t, output, "[DONE]", "流中出现错误帧时即使上游后跟 [DONE] 也绝不能向下游伪造正常结束信号")
+	require.NotNil(t, info.StreamStatus)
+	assert.True(t, info.StreamStatus.IsUpstreamStreamFault())
+}

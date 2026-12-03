@@ -531,6 +531,10 @@ func IsUpstreamRelayError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
+	// 前置/本地代理自身拨号不可达时，请求并未触达上游渠道，不得按中继代理失效熔断渠道。
+	if _, ok := IsProxyDialError(err); ok {
+		return false
+	}
 	// 429 或限流/并发超限属于上游频次/并发瞬时限制，绝非中继代理网关故障，不应归为中继代理失效
 	if err.StatusCode == http.StatusTooManyRequests || IsUpstreamRateLimitError(err) {
 		return false
@@ -593,6 +597,8 @@ func IsUpstreamRelayError(err *types.NewAPIError) bool {
 		strings.Contains(msg, "gateway error") ||
 		strings.Contains(msg, "channel timeout") ||
 		strings.Contains(msg, "service temporarily unavailable") ||
+		strings.Contains(msg, "service is temporarily unavailable") ||
+		strings.Contains(msg, "group_daily_usage_authorization_unavailable") ||
 		strings.Contains(msg, "upstream service unavailable") ||
 		strings.EqualFold(strings.TrimSpace(msg), "bad request") ||
 		strings.EqualFold(strings.TrimSpace(msg), "status_code=400, bad request") ||
@@ -632,6 +638,7 @@ func isRelayErrorTypeOrCode(typeStr, codeStr string) bool {
 		"upstream_unavailable",
 		"upstream_status_error",
 		"channel_status_error",
+		"group_daily_usage_authorization_unavailable",
 	}
 	for _, kw := range relayKeywords {
 		if typeStr != "" && strings.Contains(typeStr, kw) {
@@ -671,6 +678,8 @@ func isCapacitySignal(code, typeStr, message string) bool {
 		strings.Contains(message, "server is overloaded") ||
 		strings.Contains(message, "currently overloaded") ||
 		strings.Contains(message, "temporarily overloaded") ||
+		strings.Contains(message, "buffering capacity is exhausted") ||
+		strings.Contains(message, "capacity is exhausted") ||
 		strings.Contains(message, "负载已饱和") ||
 		strings.Contains(message, "负载已经达到上限") ||
 		strings.Contains(message, "负载已达到上限")
@@ -978,7 +987,7 @@ func IsUpstreamModelUnavailableError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
-	if IsResponsesAPINotSupportedError(err) {
+	if IsResponsesAPINotSupportedError(err) || IsUpstreamRateLimitError(err) {
 		return false
 	}
 	// 网关侧临时不可用是本判据的子集（同样换渠道重试 + 按模型熔断），措辞只在
@@ -986,7 +995,7 @@ func IsUpstreamModelUnavailableError(err *types.NewAPIError) bool {
 	if IsUpstreamGatewayModelDisabled(err) {
 		return true
 	}
-	if !IsRoutingExhaustedError(err) &&
+	if !IsRoutingExhaustedError(err) && err.StatusCode < http.StatusInternalServerError &&
 		(strings.EqualFold(string(err.GetErrorCode()), "model_not_found") ||
 			strings.EqualFold(relayErrorCodeString(err.RelayError), "model_not_found")) {
 		return true

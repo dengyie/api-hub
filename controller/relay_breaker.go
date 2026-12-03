@@ -111,6 +111,10 @@ func applyExemptChannelDegrade(c *gin.Context, channel *model.Channel, modelName
 // 归因「到底是哪个模型把它熔了」。scopeOf 与 tracker.scopeKey 同源
 // （loadbalancer.EffectiveModelName），per_model 关闭时标签自动落回渠道级。
 func applyUpstreamFailureEffects(c *gin.Context, channel *model.Channel, relayInfo *relaycommon.RelayInfo, lbAttempt *loadbalancer.RequestHandle, newAPIError *types.NewAPIError) {
+	applyUpstreamFailureEffectsWithRetry(c, channel, relayInfo, lbAttempt, newAPIError, true)
+}
+
+func applyUpstreamFailureEffectsWithRetry(c *gin.Context, channel *model.Channel, relayInfo *relaycommon.RelayInfo, lbAttempt *loadbalancer.RequestHandle, newAPIError *types.NewAPIError, willRetry bool) {
 	if newAPIError == nil {
 		return
 	}
@@ -243,9 +247,13 @@ func applyUpstreamFailureEffects(c *gin.Context, channel *model.Channel, relayIn
 			"已立即熔断")
 	case service.BreakerStreamBroken:
 		tripped := tripModelScope(newAPIError, time.Time{})
+		actionDesc := "已立即熔断（不触发重试）"
+		if willRetry {
+			actionDesc = "已立即熔断并触发重试"
+		}
 		logBreakerAlert(c, channel.Id,
 			fmt.Sprintf("渠道 #%d [%s] 上游流传输中断 (%s)", channel.Id, scopeLabel(tripped), newAPIError.Error()),
-			"已立即熔断并触发重试")
+			actionDesc)
 	case service.BreakerQuota:
 		tripped := tripModelScope(newAPIError, time.Time{})
 		logBreakerAlert(c, channel.Id,

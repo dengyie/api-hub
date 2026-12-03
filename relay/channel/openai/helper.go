@@ -253,7 +253,7 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 	}
 	logReasoningCoalesceSummary(c, info)
 
-	if info != nil && info.StreamStatus != nil && !info.StreamStatus.IsNormalEnd() {
+	if info != nil && info.StreamStatus != nil && (!info.StreamStatus.IsNormalEnd() || info.StreamStatus.HasErrors()) {
 		logger.LogWarn(c, fmt.Sprintf("stream ended abnormally (%s), skipping final [DONE] frame", info.StreamStatus.Summary()))
 		return
 	}

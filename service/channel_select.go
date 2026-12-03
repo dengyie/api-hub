@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"strings"
 
 	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/constant"
@@ -55,8 +56,37 @@ type RetryParam struct {
 	StickyKey string
 	// ExcludedIDs 选路时跳过的渠道 ID 集合（如不可用/熔断/降级/本请求已用渠道），
 	// 避免选路循环篡改全局重试计数 Retry。
-	ExcludedIDs  map[int]struct{}
-	resetNextTry bool
+	ExcludedIDs map[int]struct{}
+	// FailedProxyHosts 记录本次请求已确认「前置代理自身拨号不可达」的 proxy host:port，
+	// 重试选路时优先绕开同代理兄弟渠道、直切直连或其他正常代理，仅作最终兜底。
+	FailedProxyHosts map[string]struct{}
+	resetNextTry     bool
+}
+
+func (p *RetryParam) RecordFailedProxyHost(proxyHost string) {
+	if p == nil {
+		return
+	}
+	normalized := strings.ToLower(strings.TrimSpace(proxyHost))
+	if normalized == "" {
+		return
+	}
+	if p.FailedProxyHosts == nil {
+		p.FailedProxyHosts = make(map[string]struct{}, 2)
+	}
+	p.FailedProxyHosts[normalized] = struct{}{}
+}
+
+func (p *RetryParam) HasFailedProxyHost(rawProxyURL string) bool {
+	if p == nil || len(p.FailedProxyHosts) == 0 {
+		return false
+	}
+	key := common.ProxyEndpointKey(rawProxyURL)
+	if key == "" {
+		return false
+	}
+	_, ok := p.FailedProxyHosts[key]
+	return ok
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -349,8 +379,8 @@ func (r *channelCandidates) pickAvailable(mutexOnSkip bool) (*model.Channel, str
 		}
 	}
 
-	var overloaded, degraded *model.Channel
-	var overloadedGroup, degradedGroup, lastGroup string
+	var overloaded, degraded, deadProxyFallback *model.Channel
+	var overloadedGroup, degradedGroup, deadProxyGroup, lastGroup string
 	minInflight := math.MaxInt
 	for {
 		channel, group, err := r.resolve()
@@ -372,6 +402,14 @@ func (r *channelCandidates) pickAvailable(mutexOnSkip bool) (*model.Channel, str
 			} else {
 				excludePersistent(channel.Id)
 			}
+			continue
+		}
+		if len(param.FailedProxyHosts) > 0 && param.HasFailedProxyHost(channel.GetSetting().Proxy) {
+			if deadProxyFallback == nil {
+				deadProxyFallback, deadProxyGroup = channel, group
+			}
+			logger.LogDebug(param.Ctx, "loadbalancer: channel #%d shares unreachable proxy, deprioritized", channel.Id)
+			excludeScan(channel.Id)
 			continue
 		}
 		if tracker.IsDegraded(channel.Id, param.ModelName) {
@@ -407,6 +445,11 @@ func (r *channelCandidates) pickAvailable(mutexOnSkip bool) (*model.Channel, str
 		_, _ = tracker.IsAvailable(degraded.Id, param.ModelName)
 		logger.LogDebug(param.Ctx, "loadbalancer: using degraded channel #%d as fallback", degraded.Id)
 		return degraded, degradedGroup, nil
+	}
+	if deadProxyFallback != nil {
+		_, _ = tracker.IsAvailable(deadProxyFallback.Id, param.ModelName)
+		logger.LogDebug(param.Ctx, "loadbalancer: no non-dead-proxy channel left, falling back to channel #%d", deadProxyFallback.Id)
+		return deadProxyFallback, deadProxyGroup, nil
 	}
 	return nil, lastGroup, nil
 }

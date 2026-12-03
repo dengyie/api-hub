@@ -12,6 +12,7 @@ import (
 	"github.com/dengyie/apihub/constant"
 	relaycommon "github.com/dengyie/apihub/relay/common"
 	"github.com/dengyie/apihub/relaykit/dto"
+	"github.com/dengyie/apihub/service"
 	"github.com/dengyie/apihub/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -353,4 +354,64 @@ func TestOaiResponsesStreamHandlerKeepsNonSGLangCreatedAt(t *testing.T) {
 	_, apiErr := OaiResponsesStreamHandler(c, info, resp)
 	require.Nil(t, apiErr)
 	assert.Contains(t, w.Body.String(), `1786588600.0`)
+}
+
+func TestOaiResponsesStreamHandlerDoesNotRecordInterruptedUsageOnCreatedOnlyEOF(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service.InitTokenEncoders()
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldTimeout
+	})
+
+	t.Run("created-only EOF leaves InterruptedStreamUsage nil", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		c.Set(common.RequestIdKey, "responses-created-only-eof")
+
+		info := &relaycommon.RelayInfo{
+			DisablePing:     true,
+			OriginModelName: "gpt-6.1-sol",
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-6.1-sol"},
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(
+				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+			)),
+			Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		}
+
+		_, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, info.InterruptedStreamUsage, "仅有生命周期帧无实际产出时不得写入 InterruptedStreamUsage")
+	})
+
+	t.Run("delta-before-EOF records InterruptedStreamUsage with output tokens", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		c.Set(common.RequestIdKey, "responses-delta-eof")
+
+		info := &relaycommon.RelayInfo{
+			DisablePing:     true,
+			OriginModelName: "gpt-6.1-sol",
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-6.1-sol"},
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(
+				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"status\":\"in_progress\"}}\n\n" +
+					"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello world\"}\n\n",
+			)),
+			Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		}
+
+		_, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.NotNil(t, apiErr)
+		require.NotNil(t, info.InterruptedStreamUsage, "已交付可见文本的断流必须保留部分用量给 controller 结算")
+		assert.Greater(t, info.InterruptedStreamUsage.CompletionTokens, 0)
+	})
 }

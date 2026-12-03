@@ -967,3 +967,43 @@ func TestSelectRetryChannelReusedParamPreservesBusyAndDegradedFallbacks(t *testi
 		assert.NotContains(t, retry.ExcludedIDs, sibling274)
 	})
 }
+
+func TestSelectRetryChannelDeprioritizesFailedProxyHostAndFallsBack(t *testing.T) {
+	db := setupChannelSelectTest(t)
+	common.MemoryCacheEnabled = false
+	const modelName = "test-failed-proxy-reroute-model"
+
+	const failedID, siblingProxyID, directHealthyID = 7401, 7402, 7403
+	createTestChannelForSelectWeighted(t, db, failedID, "default", modelName, 1000)
+	createTestChannelForSelectWeighted(t, db, siblingProxyID, "default", modelName, 1000)
+	createTestChannelForSelectWeighted(t, db, directHealthyID, "default", modelName, 0)
+
+	setProxy := func(id int, proxy string) {
+		var ch model.Channel
+		require.NoError(t, db.First(&ch, id).Error)
+		ch.SetSetting(kitdto.ChannelSettings{Proxy: proxy})
+		require.NoError(t, db.Model(&ch).Update("setting", ch.Setting).Error)
+	}
+	setProxy(failedID, "http://mangoapi-ch7401:pw@127.0.0.1:9101")
+	setProxy(siblingProxyID, "http://mangoapi-ch7402:pw@127.0.0.1:9101")
+
+	c, retry := newSelectRetryParam(modelName, nil)
+	c.Set("use_channel", []string{fmt.Sprintf("%d", failedID)})
+	retry.SetRetry(1)
+	retry.RecordFailedProxyHost("127.0.0.1:9101")
+
+	// 同代理渠道 siblingProxyID 虽权重极高，但本轮应优先绕开直接切往直连渠道 directHealthyID。
+	selected, _, err := SelectRetryChannel(retry)
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, directHealthyID, selected.Id)
+	assert.NotContains(t, retry.ExcludedIDs, siblingProxyID, "暂时绕开的同代理渠道不得被永久写脏到 ExcludedIDs")
+
+	// 若直连渠道也失败且再无其他渠道，仍兜底回 siblingProxyID，而不是直接 503。
+	c.Set("use_channel", []string{fmt.Sprintf("%d", failedID), fmt.Sprintf("%d", directHealthyID)})
+	retry.SetRetry(2)
+	selected, _, err = SelectRetryChannel(retry)
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, siblingProxyID, selected.Id)
+}
