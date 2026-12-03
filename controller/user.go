@@ -355,8 +355,15 @@ func Register(c *gin.Context) {
 	}
 
 	if reserveToken != "" {
-		model.ConfirmInviteCode(reservedInviteCode, reserveToken, insertedUser.Id)
-		codeCommitted = true
+		if err := model.ConfirmInviteCode(reservedInviteCode, reserveToken, insertedUser.Id); err != nil {
+			// Code consumption failed but the user was already created. Release the
+			// reservation so the slot is not leaked; user creation stays committed.
+			common.SysLog("ConfirmInviteCode failed after user " + strconv.Itoa(insertedUser.Id) +
+				" was created: " + err.Error())
+			model.ReleaseInviteCode(reservedInviteCode, reserveToken)
+		} else {
+			codeCommitted = true
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{

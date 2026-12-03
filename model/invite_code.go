@@ -78,11 +78,13 @@ func ReleaseInviteCode(code string, token string) {
 }
 
 // ConfirmInviteCode permanently consumes a reserved code (registration succeeded).
-func ConfirmInviteCode(code string, token string, userID int) {
+// Returns an error if the code was not in reserved state or the write failed, so
+// the caller can fall back to releasing the code instead of leaking a slot.
+func ConfirmInviteCode(code string, token string, userID int) error {
 	if code == "" || token == "" {
-		return
+		return ErrInviteCodeInvalid
 	}
-	DB.Model(&InviteCode{}).
+	result := DB.Model(&InviteCode{}).
 		Where("code = ? AND status = ? AND reserved_token = ?", code, InviteCodeStatusReserved, token).
 		Updates(map[string]any{
 			"status":         InviteCodeStatusUsed,
@@ -90,6 +92,13 @@ func ConfirmInviteCode(code string, token string, userID int) {
 			"used_user_id":   userID,
 			"reserved_token": "",
 		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrInviteCodeInvalid
+	}
+	return nil
 }
 
 // InviteCodesEnabled reports whether any invite code exists. Once the admin
@@ -109,22 +118,28 @@ func CreateInviteCodes(count int, note string) ([]string, error) {
 	}
 	codes := make([]string, 0, count)
 	seen := make(map[string]bool, count)
-	for len(codes) < count {
-		code := common.GetRandomString(24)
-		if seen[code] {
-			continue
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		for len(codes) < count {
+			code := common.GetRandomString(24)
+			if seen[code] {
+				continue
+			}
+			seen[code] = true
+			ic := InviteCode{
+				Code:        code,
+				Status:      InviteCodeStatusUnused,
+				Note:        note,
+				CreatedTime: common.GetTimestamp(),
+			}
+			if err := tx.Create(&ic).Error; err != nil {
+				return err
+			}
+			codes = append(codes, code)
 		}
-		seen[code] = true
-		ic := InviteCode{
-			Code:        code,
-			Status:      InviteCodeStatusUnused,
-			Note:        note,
-			CreatedTime: common.GetTimestamp(),
-		}
-		if err := DB.Create(&ic).Error; err != nil {
-			return nil, err
-		}
-		codes = append(codes, code)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return codes, nil
 }
@@ -135,7 +150,23 @@ func GetAllInviteCodes() ([]*InviteCode, error) {
 	return codes, err
 }
 
+// DisableInviteCode revokes an UNUSED code. Reserved/used codes are immutable:
+// disabling them would either race with a pending registration or destroy the
+// used_user_id audit trail. Disabling an already-disabled code is a no-op.
 func DisableInviteCode(id int) error {
-	return DB.Model(&InviteCode{}).Where("id = ?", id).
-		Updates(map[string]any{"status": InviteCodeStatusDisabled, "reserved_token": ""}).Error
+	result := DB.Model(&InviteCode{}).
+		Where("id = ? AND status = ?", id, InviteCodeStatusUnused).
+		Updates(map[string]any{"status": InviteCodeStatusDisabled})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		// Distinguish "not found" from "not unused" for the admin caller.
+		var ic InviteCode
+		if err := DB.First(&ic, "id = ?", id).Error; err != nil {
+			return err
+		}
+		return errors.New("only unused invite codes can be disabled")
+	}
+	return nil
 }

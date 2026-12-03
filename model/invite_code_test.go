@@ -84,7 +84,7 @@ func TestInviteCodeReserveReleaseConfirm(t *testing.T) {
 	require.NoError(t, err, "released code can be reserved again")
 	assert.NotEqual(t, tok, tok2, "new reservation gets a fresh token")
 
-	ConfirmInviteCode(code, tok2, 42)
+	require.NoError(t, ConfirmInviteCode(code, tok2, 42))
 
 	var stored InviteCode
 	require.NoError(t, DB.First(&stored, "code = ?", code).Error)
@@ -105,13 +105,79 @@ func TestInviteCodesEnabledAndDisable(t *testing.T) {
 
 	tok, err := ReserveInviteCode(codes[0])
 	require.NoError(t, err)
-	ConfirmInviteCode(codes[0], tok, 1)
+	require.NoError(t, ConfirmInviteCode(codes[0], tok, 1))
 
-	var first InviteCode
-	require.NoError(t, DB.First(&first, "code = ?", codes[0]).Error)
-	require.NoError(t, DisableInviteCode(first.Id))
+	// Used codes are inherently non-reservable; disabling them is now rejected.
 	_, err = ReserveInviteCode(codes[0])
 	assert.ErrorIs(t, err, ErrInviteCodeInvalid)
+	var first InviteCode
+	require.NoError(t, DB.First(&first, "code = ?", codes[0]).Error)
+	require.Error(t, DisableInviteCode(first.Id), "used codes are immutable")
+
+	// The still-unused code can be disabled and then cannot be reserved.
+	var second InviteCode
+	require.NoError(t, DB.First(&second, "code = ?", codes[1]).Error)
+	require.NoError(t, DisableInviteCode(second.Id))
 	_, err = ReserveInviteCode(codes[1])
-	assert.NoError(t, err, "other code remains usable")
+	assert.ErrorIs(t, err, ErrInviteCodeInvalid, "disabled code cannot be reserved")
+}
+
+func TestConfirmInviteCodeRejectsStaleToken(t *testing.T) {
+	resetInviteCodes(t)
+
+	codes, err := CreateInviteCodes(1, "confirm-guard")
+	require.NoError(t, err)
+	code := codes[0]
+
+	tok, err := ReserveInviteCode(code)
+	require.NoError(t, err)
+
+	// Confirm with a stale token must fail and leave the code reserved.
+	require.ErrorIs(t, ConfirmInviteCode(code, "stale-token", 7), ErrInviteCodeInvalid)
+	var mid InviteCode
+	require.NoError(t, DB.First(&mid, "code = ?", code).Error)
+	assert.Equal(t, InviteCodeStatusReserved, mid.Status, "stale confirm must not consume the code")
+
+	require.NoError(t, ConfirmInviteCode(code, tok, 7))
+	// Double confirm must fail.
+	require.ErrorIs(t, ConfirmInviteCode(code, tok, 7), ErrInviteCodeInvalid)
+	var end InviteCode
+	require.NoError(t, DB.First(&end, "code = ?", code).Error)
+	assert.Equal(t, InviteCodeStatusUsed, end.Status)
+	assert.Equal(t, 7, end.UsedUserId)
+}
+
+func TestDisableInviteCodeOnlyDisablesUnused(t *testing.T) {
+	resetInviteCodes(t)
+
+	codes, err := CreateInviteCodes(3, "disable-guard")
+	require.NoError(t, err)
+
+	// Reserved code cannot be disabled (would race with a pending registration).
+	tok, err := ReserveInviteCode(codes[0])
+	require.NoError(t, err)
+	var reserved InviteCode
+	require.NoError(t, DB.First(&reserved, "code = ?", codes[0]).Error)
+	require.Error(t, DisableInviteCode(reserved.Id))
+	require.NoError(t, DB.First(&reserved, "code = ?", codes[0]).Error)
+	assert.Equal(t, InviteCodeStatusReserved, reserved.Status, "reserved code status must be immutable")
+
+	// Used code cannot be disabled (would destroy audit trail).
+	ReleaseInviteCode(codes[0], tok)
+	tok2, err := ReserveInviteCode(codes[1])
+	require.NoError(t, err)
+	require.NoError(t, ConfirmInviteCode(codes[1], tok2, 42))
+	var used InviteCode
+	require.NoError(t, DB.First(&used, "code = ?", codes[1]).Error)
+	require.Error(t, DisableInviteCode(used.Id))
+	require.NoError(t, DB.First(&used, "code = ?", codes[1]).Error)
+	assert.Equal(t, InviteCodeStatusUsed, used.Status, "used code status must be immutable")
+	assert.Equal(t, 42, used.UsedUserId, "audit trail must survive a disable attempt")
+
+	// An unused code can still be disabled.
+	var unused InviteCode
+	require.NoError(t, DB.First(&unused, "code = ?", codes[2]).Error)
+	require.NoError(t, DisableInviteCode(unused.Id))
+	require.NoError(t, DB.First(&unused, "code = ?", codes[2]).Error)
+	assert.Equal(t, InviteCodeStatusDisabled, unused.Status)
 }
