@@ -2036,3 +2036,28 @@ func TestStreamScannerHoldPrefix_PostExpireSentinelWithheldAndBroken(t *testing.
 	assert.Equal(t, []string{roleFrame}, got, "超时后到达的哨兵帧不得下发给 dataHandler")
 	assert.Zero(t, info.ReceivedVisibleContentBytes)
 }
+
+func TestStreamScannerHandler_MalformedJSONPrefixDiscardsHeldFramesAndAllowsRetry(t *testing.T) {
+	t.Parallel()
+
+	createdFrame := `{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`
+	malformedFrame := `{"type":"response.output_text.delta","del`
+	body := "data: " + createdFrame + "\n\n" + "data: " + malformedFrame + "\n\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	var brokenErr *loadbalancer.StreamBrokenError
+	require.ErrorAs(t, err, &brokenErr)
+	assert.Zero(t, info.ReceivedVisibleContentBytes, "截断 JSON 不得计入可见内容字节")
+	assert.False(t, c.Writer.Written(), "不得放行扣留的 lifecycle 前缀污染写入态")
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, got, "未交付可见内容前遇到截断 JSON 应整体丢弃前缀供外层透明重试")
+}

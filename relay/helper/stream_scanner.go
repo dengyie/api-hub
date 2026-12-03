@@ -467,6 +467,17 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			return true
 		}
 
+		// 在首个可见内容提交前，上游发来半截/语法非法的 JSON 对象帧（例如 `{"type":...` 截断）：
+		// 既不能放行扣留的 lifecycle 前缀（会提交 HTTP 200），也不应计入 ReceivedVisibleContentBytes，
+		// 应立即丢弃前缀并以扫描错误退出，让外层无缝换渠道重试，避免干等超时。
+		if holdStructuralPrefix && info.ReceivedVisibleContentBytes == 0 && isMalformedJSONObjectFrame(data) {
+			malformedErr := fmt.Errorf("malformed JSON stream frame: %s", common.LocalLogPreview(data))
+			logger.LogWarn(c, malformedErr.Error())
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, malformedErr)
+			info.StreamStatus.RecordError(malformedErr.Error())
+			return false
+		}
+
 		if holdingPrefix {
 			if FrameIsHoldablePrefix(data) {
 				if heldErrFrame == "" && frameIsUpstreamError(data) {

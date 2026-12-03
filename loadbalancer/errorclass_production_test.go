@@ -445,4 +445,29 @@ func TestCurfewErrorAndDynamicEndTime(t *testing.T) {
 	// 无时间范围文案回落默认早 8 点
 	noRange := newTextError("provider_code=system_curfew", http.StatusForbidden)
 	assert.Equal(t, time.Date(2026, 12, 4, 8, 0, 0, 0, loc), CurfewEndTimeForError(noRange, dawnNow))
+
+	// 对抗用例 1：“不可调用时段”否定前缀不得被可调用时段正则反噬，应取结束时刻 08:00
+	negPrefix := newTextError("不可调用时段为：00:00~08:00", http.StatusForbidden)
+	assert.True(t, IsCurfewError(negPrefix))
+	assert.Equal(t, time.Date(2026, 12, 4, 8, 0, 0, 0, loc), CurfewEndTimeForError(negPrefix, dawnNow))
+
+	// 对抗用例 2：中间含较长修饰语（超出 8 字符）的可调用时段不得跌入黑名单终点 18:00
+	longMid := newTextError("当前分组本时段不可调用，可调用时段（北京时间每日）为：09:00~18:00", http.StatusForbidden)
+	assert.True(t, IsCurfewError(longMid))
+	assert.Equal(t, time.Date(2026, 12, 4, 9, 0, 0, 0, loc), CurfewEndTimeForError(longMid, nightNow))
+
+	// 对抗用例 3：“开放时段 09:00~18:00” 取开放起始时刻 09:00
+	openWindow := newTextError("当前分组本时段不可调用，开放时段 09:00~18:00", http.StatusForbidden)
+	assert.True(t, IsCurfewError(openWindow))
+	assert.Equal(t, time.Date(2026, 12, 4, 9, 0, 0, 0, loc), CurfewEndTimeForError(openWindow, nightNow))
+
+	// 对抗用例 4：同时出现 system_curfew 与可调用时段时，以正向允许窗口起点 09:00 为准
+	both := newTextError("system_curfew: 当前分组本时段不可调用，可调用时段为：09:00~18:00", http.StatusForbidden)
+	assert.True(t, IsCurfewError(both))
+	assert.Equal(t, time.Date(2026, 12, 4, 9, 0, 0, 0, loc), CurfewEndTimeForError(both, nightNow))
+
+	// 对抗用例 5：仅有“本时段不可调用”且附带未知语义区间时，回落早 8 点，绝不可取停业终点 18:00
+	ambiguous := newTextError("当前分组本时段不可调用，仅限 09:00~18:00 使用", http.StatusForbidden)
+	assert.True(t, IsCurfewError(ambiguous))
+	assert.Equal(t, time.Date(2026, 12, 4, 8, 0, 0, 0, loc), CurfewEndTimeForError(ambiguous, nightNow))
 }

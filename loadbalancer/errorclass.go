@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dengyie/apihub/relaykit/types"
 )
@@ -32,8 +33,9 @@ import (
 var rateLimitUnitRe = regexp.MustCompile(`\b(?:rpm|tpm)\b`)
 
 var (
-	callableWindowRe = regexp.MustCompile(`可调用时段[^0-9]{0,8}(\d{1,2}):(\d{2})\s*[~～\-至到]\s*(\d{1,2}):(\d{2})`)
-	curfewRangeRe    = regexp.MustCompile(`(\d{1,2}):(\d{2})\s*[~～\-至到]\s*(\d{1,2}):(\d{2})`)
+	callableKeywordRe = regexp.MustCompile(`(?:可调用时段|开放时段|可用时段)[^0-9]{0,24}(\d{1,2}):(\d{2})\s*[~～\-至到]\s*(\d{1,2}):(\d{2})`)
+	blackoutWindowRe  = regexp.MustCompile(`(?:不可调用时段|非可调用时段|禁止调用时段|禁用时段|限制时段|宵禁时段|宵禁|system_curfew)[^0-9]{0,24}(\d{1,2}):(\d{2})\s*[~～\-至到]\s*(\d{1,2}):(\d{2})`)
+	curfewRangeRe     = regexp.MustCompile(`(\d{1,2}):(\d{2})\s*[~～\-至到]\s*(\d{1,2}):(\d{2})`)
 )
 
 // IsCurfewMessage 判断错误文本是否属于按营业/宵禁时段限流的服务不可用提示。
@@ -120,22 +122,45 @@ func CurfewEndTime(now time.Time) time.Time {
 	return end
 }
 
-// CurfewEndTimeForError 结合上游报文动态解析下次恢复时刻：
-// 1. 若含“可调用时段 XX:XX~YY:YY”，取起始时刻 XX:XX 作为下次开放时刻；
-// 2. 否则若含宵禁区间 “XX:XX-YY:YY”，取结束时刻 YY:YY；
-// 3. 均未命中或时间非法时回落到默认 CurfewEndTime（早 8 点）。
-func CurfewEndTimeForError(err *types.NewAPIError, now time.Time) time.Time {
-	if err != nil {
-		msg := err.Error()
-		if m := callableWindowRe.FindStringSubmatch(msg); len(m) == 5 {
-			if h, min, ok := parseClockPair(m[1], m[2]); ok {
-				return nextShanghaiClockTime(now, h, min)
+func parseCurfewWakeClock(msg string) (int, int, bool) {
+	// 1. 正向允许窗口优先（可调用/开放/可用时段），跳过被“不/非”否定的前缀（如“不可调用时段”）。
+	for _, idx := range callableKeywordRe.FindAllStringSubmatchIndex(msg, -1) {
+		if idx[0] > 0 {
+			prevRune, _ := utf8.DecodeLastRuneInString(msg[:idx[0]])
+			if prevRune == '不' || prevRune == '非' {
+				continue
 			}
 		}
+		if h, min, ok := parseClockPair(msg[idx[2]:idx[3]], msg[idx[4]:idx[5]]); ok {
+			return h, min, true
+		}
+	}
+	// 2. 显式黑名单/宵禁窗口，取禁止结束时刻。
+	if m := blackoutWindowRe.FindStringSubmatch(msg); len(m) == 5 {
+		if h, min, ok := parseClockPair(m[3], m[4]); ok {
+			return h, min, true
+		}
+	}
+	// 3. 前置区间型宵禁兜底（如“00:00-8:00 宵禁”），仅在明确宵禁/不可调用时段语境下取终点；
+	// 仅含“本时段不可调用”但区间语义不明时不得盲目取终点，交由调用方回落早 8 点。
+	if strings.Contains(msg, "宵禁") || strings.Contains(msg, "system_curfew") || strings.Contains(msg, "不可调用时段") {
 		if m := curfewRangeRe.FindStringSubmatch(msg); len(m) == 5 {
 			if h, min, ok := parseClockPair(m[3], m[4]); ok {
-				return nextShanghaiClockTime(now, h, min)
+				return h, min, true
 			}
+		}
+	}
+	return 0, 0, false
+}
+
+// CurfewEndTimeForError 结合上游报文动态解析下次恢复时刻：
+// 1. 若含正向允许窗口（可调用时段/开放时段/可用时段 XX:XX~YY:YY），取起始时刻 XX:XX 作为下次开放时刻；
+// 2. 若含显式黑名单/宵禁区间（不可调用时段/宵禁/system_curfew XX:XX-YY:YY），取结束时刻 YY:YY；
+// 3. 均未命中、区间语义不明或时间非法时回落到默认 CurfewEndTime（早 8 点）。
+func CurfewEndTimeForError(err *types.NewAPIError, now time.Time) time.Time {
+	if err != nil {
+		if h, min, ok := parseCurfewWakeClock(err.Error()); ok {
+			return nextShanghaiClockTime(now, h, min)
 		}
 	}
 	return CurfewEndTime(now)

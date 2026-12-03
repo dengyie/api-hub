@@ -423,10 +423,12 @@ func TestOaiResponsesStreamHandlerDoesNotRecordInterruptedUsageOnCreatedOnlyEOF(
 
 		info := &relaycommon.RelayInfo{
 			DisablePing:     true,
+			IsStream:        true,
 			OriginModelName: "gpt-6.1-sol",
 			ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-6.1-sol"},
 		}
 		info.SetEstimatePromptTokens(5000)
+		common.SetContextKey(c, constant.ContextKeyRelayInfo, info)
 		resp := &http.Response{
 			StatusCode: http.StatusOK,
 			Body: io.NopCloser(strings.NewReader(
@@ -437,8 +439,12 @@ func TestOaiResponsesStreamHandlerDoesNotRecordInterruptedUsageOnCreatedOnlyEOF(
 
 		_, apiErr := OaiResponsesStreamHandler(c, info, resp)
 		require.NotNil(t, apiErr)
-		assert.Greater(t, info.ReceivedVisibleContentBytes, 0, "截断 JSON 会触发 scanner 保守计字节")
-		assert.Nil(t, info.InterruptedStreamUsage, "未产出合法可计费内容时绝不能写入全零 InterruptedStreamUsage")
+		assert.Zero(t, info.ReceivedVisibleContentBytes, "截断 JSON 必须在扫描层拦截，不得计入可见字节")
+		assert.False(t, c.Writer.Written(), "截断 JSON 不得提交响应写状态")
+		assert.Nil(t, info.InterruptedStreamUsage, "未产出合法可计费内容时绝不能写入 InterruptedStreamUsage")
+		decision := service.DecideRelayRetry(c, apiErr, 3)
+		assert.Equal(t, "retry", decision.Action)
+		assert.Equal(t, "stream_broken", decision.Reason)
 	})
 
 	t.Run("created then malformed JSON before EOF leaves InterruptedStreamUsage nil", func(t *testing.T) {
@@ -449,10 +455,12 @@ func TestOaiResponsesStreamHandlerDoesNotRecordInterruptedUsageOnCreatedOnlyEOF(
 
 		info := &relaycommon.RelayInfo{
 			DisablePing:     true,
+			IsStream:        true,
 			OriginModelName: "gpt-6.1-sol",
 			ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-6.1-sol"},
 		}
 		info.SetEstimatePromptTokens(5000)
+		common.SetContextKey(c, constant.ContextKeyRelayInfo, info)
 		resp := &http.Response{
 			StatusCode: http.StatusOK,
 			Body: io.NopCloser(strings.NewReader(
@@ -464,6 +472,41 @@ func TestOaiResponsesStreamHandlerDoesNotRecordInterruptedUsageOnCreatedOnlyEOF(
 
 		_, apiErr := OaiResponsesStreamHandler(c, info, resp)
 		require.NotNil(t, apiErr)
+		assert.Zero(t, info.ReceivedVisibleContentBytes, "截断 JSON 不得冲刷 lifecycle 前缀或计入可见字节")
+		assert.False(t, c.Writer.Written(), "response.created 前缀应随截断丢弃，不得提交写入态")
 		assert.Nil(t, info.InterruptedStreamUsage, "仅生命周期帧加后续截断 JSON 仍无有效产出，不得写入 InterruptedStreamUsage")
+		decision := service.DecideRelayRetry(c, apiErr, 3)
+		assert.Equal(t, "retry", decision.Action)
+		assert.Equal(t, "stream_broken", decision.Reason)
+	})
+
+	t.Run("custom_tool_call_input delta before EOF records InterruptedStreamUsage", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		c.Set(common.RequestIdKey, "responses-custom-tool-delta-eof")
+
+		info := &relaycommon.RelayInfo{
+			DisablePing:     true,
+			IsStream:        true,
+			OriginModelName: "gpt-6.1-sol",
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-6.1-sol"},
+		}
+		info.SetEstimatePromptTokens(5000)
+		common.SetContextKey(c, constant.ContextKeyRelayInfo, info)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(
+				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_4\",\"status\":\"in_progress\"}}\n\n" +
+					"data: {\"type\":\"response.custom_tool_call_input.delta\",\"delta\":\"*** Begin Patch\\n+fmt.Println(1)\\n*** End Patch\"}\n\n",
+			)),
+			Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		}
+
+		_, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.NotNil(t, apiErr)
+		require.NotNil(t, info.InterruptedStreamUsage, "Codex custom_tool_call_input.delta 断流必须结算部分用量")
+		assert.Equal(t, 5000, info.InterruptedStreamUsage.PromptTokens)
+		assert.Greater(t, info.InterruptedStreamUsage.CompletionTokens, 0)
 	})
 }

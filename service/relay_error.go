@@ -210,6 +210,7 @@ func EvaluateRelayFailure(c *gin.Context, err *types.NewAPIError, retryTimes int
 	}
 
 	decision.IsPreStreamNonTTFT = err.StatusCode != 400 &&
+		!loadbalancer.IsCurfewError(err) &&
 		!loadbalancer.IsUpstreamSessionTurnLimitError(err) &&
 		!loadbalancer.IsTTFTTimeout(err) &&
 		!isProxyDialErr(err) &&

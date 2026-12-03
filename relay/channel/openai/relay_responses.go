@@ -105,6 +105,10 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		var streamResponse dto.ResponsesStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
 			logger.LogError(c, "failed to unmarshal stream response: "+err.Error())
+			if !accumulator.HasBillableOutput() {
+				sr.Stop(err)
+				return
+			}
 			sr.Error(err)
 			return
 		}

@@ -531,6 +531,7 @@ func TestEvaluateRelayFailure(t *testing.T) {
 		assert.Equal(t, "curfew_retry", decision.PolicyDecision.Reason)
 		assert.Equal(t, BreakerCurfew, decision.BreakerEffect)
 		assert.False(t, decision.CurfewUntil.IsZero())
+		assert.False(t, decision.IsPreStreamNonTTFT, "宵禁走定时熔断，不得污染硬失败与退避计数")
 	})
 
 	t.Run("#319 callable window curfew 403 sets curfew_retry and dynamic wake-up", func(t *testing.T) {
@@ -540,6 +541,7 @@ func TestEvaluateRelayFailure(t *testing.T) {
 		assert.Equal(t, "retry", decision.PolicyDecision.Action)
 		assert.Equal(t, "curfew_retry", decision.PolicyDecision.Reason)
 		assert.Equal(t, BreakerCurfew, decision.BreakerEffect)
+		assert.False(t, decision.IsPreStreamNonTTFT, "宵禁走定时熔断，不得污染硬失败与退避计数")
 		loc, _ := time.LoadLocation("Asia/Shanghai")
 		if loc == nil {
 			loc = time.FixedZone("CST", 8*3600)

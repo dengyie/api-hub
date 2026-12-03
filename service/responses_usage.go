@@ -15,13 +15,14 @@ import (
 // Finish's usage through the normal text billing path, including interrupted
 // streams. Observe and Finish must be called by the same stream owner.
 type ResponsesUsageAccumulator struct {
-	info           *relaycommon.RelayInfo
-	usage          *dto.Usage
-	outputText     strings.Builder
-	imageCounter   relaycommon.ImageGenerationCallCounter
-	imageCommitted bool
-	started        bool
-	finished       bool
+	info             *relaycommon.RelayInfo
+	usage            *dto.Usage
+	outputText       strings.Builder
+	imageCounter     relaycommon.ImageGenerationCallCounter
+	imageCommitted   bool
+	hasNonTextOutput bool
+	started          bool
+	finished         bool
 }
 
 func NewResponsesUsageAccumulator(info *relaycommon.RelayInfo) *ResponsesUsageAccumulator {
@@ -60,10 +61,28 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse) 
 		a.imageCounter.Commit(a.info)
 		a.imageCommitted = true
 	case "response.output_text.delta", "response.function_call_arguments.delta",
+		"response.custom_tool_call_input.delta", "response.mcp_call_arguments.delta",
+		"response.code_interpreter_call_code.delta", "response.audio_transcript.delta",
 		"response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.refusal.delta":
 		// Every delta kind here is generated output that upstream bills as
 		// output tokens, so all of them feed the missing-usage estimate.
 		a.outputText.WriteString(event.Delta)
+	case "response.audio.delta":
+		if event.Delta != "" {
+			a.hasNonTextOutput = true
+		}
+	case "response.output_text.done":
+		if a.outputText.Len() == 0 && event.Text != nil && *event.Text != "" {
+			a.outputText.WriteString(*event.Text)
+		}
+	case "response.function_call_arguments.done":
+		if a.outputText.Len() == 0 && event.Arguments != nil && *event.Arguments != "" {
+			a.outputText.WriteString(*event.Arguments)
+		}
+	case "response.custom_tool_call_input.done":
+		if a.outputText.Len() == 0 && event.Input != nil && *event.Input != "" {
+			a.outputText.WriteString(*event.Input)
+		}
 	case dto.ResponsesOutputTypeItemDone:
 		if event.Item == nil {
 			return
@@ -138,7 +157,7 @@ func (a *ResponsesUsageAccumulator) HasBillableOutput() bool {
 	if a == nil {
 		return false
 	}
-	if a.outputText.Len() > 0 ||
+	if a.outputText.Len() > 0 || a.hasNonTextOutput ||
 		a.usage.PromptTokens > 0 || a.usage.CompletionTokens > 0 || a.usage.TotalTokens > 0 {
 		return true
 	}

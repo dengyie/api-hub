@@ -347,3 +347,84 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesUsageAccumulatorCustomToolAndDoneEvents(t *testing.T) {
+	model := "gpt-4o"
+	patchText := "*** Begin Patch\n*** Update File: main.go\n+fmt.Println(\"ok\")\n*** End Patch"
+	mcpArgs := `{"query":"status"}`
+	doneText := "final direct done output"
+
+	t.Run("custom_tool_call_input delta is billable and estimates output tokens", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:  &relaycommon.ChannelMeta{UpstreamModelName: model},
+			StreamStatus: relaycommon.NewStreamStatus(),
+		}
+		info.SetEstimatePromptTokens(500)
+		accumulator := NewResponsesUsageAccumulator(info)
+		accumulator.Observe(&dto.ResponsesStreamResponse{Type: "response.created"})
+		accumulator.Observe(&dto.ResponsesStreamResponse{
+			Type:  "response.custom_tool_call_input.delta",
+			Delta: patchText,
+		})
+		assert.True(t, accumulator.HasBillableOutput())
+		usage := accumulator.Finish()
+		assert.Equal(t, 500, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 0)
+		assert.Equal(t, 500+usage.CompletionTokens, usage.TotalTokens)
+	})
+
+	t.Run("mcp_call_arguments delta is billable and estimates output tokens", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:  &relaycommon.ChannelMeta{UpstreamModelName: model},
+			StreamStatus: relaycommon.NewStreamStatus(),
+		}
+		info.SetEstimatePromptTokens(200)
+		accumulator := NewResponsesUsageAccumulator(info)
+		accumulator.Observe(&dto.ResponsesStreamResponse{
+			Type:  "response.mcp_call_arguments.delta",
+			Delta: mcpArgs,
+		})
+		assert.True(t, accumulator.HasBillableOutput())
+		usage := accumulator.Finish()
+		assert.Equal(t, 200, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 0)
+	})
+
+	t.Run("done events without prior deltas retain output text and tool input", func(t *testing.T) {
+		info1 := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: model}, StreamStatus: relaycommon.NewStreamStatus()}
+		info1.SetEstimatePromptTokens(300)
+		acc1 := NewResponsesUsageAccumulator(info1)
+		acc1.Observe(&dto.ResponsesStreamResponse{Type: "response.output_text.done", Text: &doneText})
+		assert.True(t, acc1.HasBillableOutput())
+		u1 := acc1.Finish()
+		assert.Equal(t, 300, u1.PromptTokens)
+		assert.Greater(t, u1.CompletionTokens, 0)
+
+		info2 := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: model}, StreamStatus: relaycommon.NewStreamStatus()}
+		info2.SetEstimatePromptTokens(400)
+		acc2 := NewResponsesUsageAccumulator(info2)
+		acc2.Observe(&dto.ResponsesStreamResponse{Type: "response.custom_tool_call_input.done", Input: &patchText})
+		assert.True(t, acc2.HasBillableOutput())
+		u2 := acc2.Finish()
+		assert.Equal(t, 400, u2.PromptTokens)
+		assert.Greater(t, u2.CompletionTokens, 0)
+	})
+
+	t.Run("audio delta marks billable output without feeding base64 into text counter", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:  &relaycommon.ChannelMeta{UpstreamModelName: model},
+			StreamStatus: relaycommon.NewStreamStatus(),
+		}
+		info.SetEstimatePromptTokens(600)
+		accumulator := NewResponsesUsageAccumulator(info)
+		accumulator.Observe(&dto.ResponsesStreamResponse{
+			Type:  "response.audio.delta",
+			Delta: "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=",
+		})
+		assert.True(t, accumulator.HasBillableOutput())
+		usage := accumulator.Finish()
+		assert.Equal(t, 600, usage.PromptTokens)
+		assert.Equal(t, 0, usage.CompletionTokens)
+		assert.Equal(t, 600, usage.TotalTokens)
+	})
+}

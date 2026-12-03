@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -588,6 +589,21 @@ func frameHasVisiblePayload(data string, fields ...string) bool {
 		}
 	}
 	return false
+}
+
+// isMalformedJSONObjectFrame reports whether an SSE data frame starts a JSON
+// object ('{') but is truncated or syntactically invalid JSON. Used before the
+// first visible content commit so a truncated/malformed upstream chunk aborts
+// without flushing held structural frames or locking response_committed.
+func isMalformedJSONObjectFrame(data string) bool {
+	trimmed := strings.TrimSpace(data)
+	if !strings.HasPrefix(trimmed, "{") {
+		return false
+	}
+	if !strings.HasSuffix(trimmed, "}") {
+		return true
+	}
+	return !json.Valid([]byte(trimmed))
 }
 
 // FrameIsHoldablePrefix reports whether an SSE data frame may be held back
