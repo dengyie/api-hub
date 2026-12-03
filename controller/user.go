@@ -271,10 +271,34 @@ func Register(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgUserExists)
 		return
 	}
-	inviterId, err := resolveRegistrationInviterID(user.AffCode)
-	if err != nil {
-		writeRegistrationAffiliateError(c, err)
-		return
+	// Invite-code gate: once the admin generates one-time codes, every
+	// registration must present one. Reserve it atomically here and release it
+	// on any failure path; only confirm after the user is fully created.
+	inviterId := 0
+	var reservedInviteCode, reserveToken string
+	codeCommitted := false
+	defer func() {
+		if reserveToken != "" && !codeCommitted {
+			model.ReleaseInviteCode(reservedInviteCode, reserveToken)
+		}
+	}()
+	if model.InviteCodesEnabled() {
+		reservedInviteCode = strings.TrimSpace(user.AffCode)
+		reserveToken, err = model.ReserveInviteCode(reservedInviteCode)
+		if err != nil {
+			if errors.Is(err, model.ErrInviteCodeRequired) {
+				common.ApiErrorI18n(c, i18n.MsgUserAffCodeEmpty)
+			} else {
+				common.ApiErrorI18n(c, i18n.MsgUserAffCodeInvalid)
+			}
+			return
+		}
+	} else {
+		inviterId, err = resolveRegistrationInviterID(user.AffCode)
+		if err != nil {
+			writeRegistrationAffiliateError(c, err)
+			return
+		}
 	}
 	cleanUser := model.User{
 		Username:    user.Username,
@@ -328,6 +352,11 @@ func Register(c *gin.Context) {
 			common.ApiErrorI18n(c, i18n.MsgCreateDefaultTokenErr)
 			return
 		}
+	}
+
+	if reserveToken != "" {
+		model.ConfirmInviteCode(reservedInviteCode, reserveToken, insertedUser.Id)
+		codeCommitted = true
 	}
 
 	c.JSON(http.StatusOK, gin.H{

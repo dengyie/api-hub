@@ -396,6 +396,7 @@ func migrateDB() error {
 		&AuthzRole{},
 		&UserAccessToken{},
 		&ParamStripRule{},
+		&InviteCode{},
 	)
 	if err != nil {
 		return err

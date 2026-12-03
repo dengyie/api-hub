@@ -222,6 +222,11 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/token/batch":      accessTokenScopeRule("api_key:write"),
 	"POST /api/token/batch/keys": accessTokenScopeRule("api_key:reveal"),
 
+	// router/api-router.go: /api/invite-code
+	"GET /api/invite-code/":       accessTokenScopeRule("user:read"),
+	"POST /api/invite-code/":      accessTokenScopeRule("user:write"),
+	"DELETE /api/invite-code/:id": accessTokenScopeRule("user:write"),
+
 	// router/api-router.go: /api/redemption
 	"GET /api/redemption/":           accessTokenScopeRule("redemption:read"),
 	"GET /api/redemption/search":     accessTokenScopeRule("redemption:read"),

@@ -313,6 +313,14 @@ func SetApiRouter(router *gin.Engine) {
 			}
 		}
 
+		inviteCodeRoute := apiRouter.Group("/invite-code")
+		inviteCodeRoute.Use(middleware.AdminAuth())
+		{
+			inviteCodeRoute.GET("/", controller.GetInviteCodes)
+			inviteCodeRoute.POST("/", controller.CreateInviteCodes)
+			inviteCodeRoute.DELETE("/:id", controller.DisableInviteCode)
+		}
+
 		redemptionRoute := apiRouter.Group("/redemption")
 		redemptionRoute.Use(middleware.AdminAuth())
 		{
