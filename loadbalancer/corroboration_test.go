@@ -425,3 +425,47 @@ func TestCorroborationWindowIsAuthoritativeUnderEscalation(t *testing.T) {
 	assert.False(t, ready, "不得据陈旧证据触发不可逆禁用")
 	assert.Equal(t, 1, count, "新窗口从 1 起计")
 }
+
+// TestCorroborationSurvivesBreakerEscalationCooldown 覆盖 2026-12-03 #471/#469 线上死锁：
+// 当 default.breaker.cooldown_seconds=300、auto_disable_corroboration_window_seconds=600 时，
+// 递增退避冷却可达 600~1800s，原先固定 600s 窗口导致第 3 次失败前必然过期。
+// 修复后：① 步长窗口自动抬高至 cooldown*(cap+1)=2100s；② 每次失败滑动刷新 windowStart。
+func TestCorroborationSurvivesBreakerEscalationCooldown(t *testing.T) {
+	defer resetCorroborationForTest()()
+	prev := GetPolicy()
+	p := corroborationPolicyForTest(3, 600)
+	p.Default.Breaker.CooldownSeconds = 300
+	SetPolicy(p)
+	t.Cleanup(func() { SetPolicy(prev) })
+
+	const ch = 471
+	key := corroborationKey(ch, corroborationBucketModel(CorroborationClassStatusCode, "deepseek-v4-flash"), CorroborationClassStatusCode)
+
+	ready, count := RecordAutoDisableSignal(ch, "deepseek-v4-flash", CorroborationClassStatusCode)
+	require.False(t, ready)
+	require.Equal(t, 1, count)
+
+	// 经过第 1 次 300s 冷却后再次失败，必须累积到 2/3 并刷新时间点
+	corroborationRegistry.mu.Lock()
+	corroborationRegistry.m[key].windowStart = time.Now().Add(-305 * time.Second)
+	corroborationRegistry.mu.Unlock()
+	ready, count = RecordAutoDisableSignal(ch, "deepseek-v4-flash", CorroborationClassStatusCode)
+	require.False(t, ready)
+	require.Equal(t, 2, count)
+
+	// 经过最高阶 1800s 冷却（< 2100s）后第 3 次失败，必须达阈值 3/3 放行
+	corroborationRegistry.mu.Lock()
+	corroborationRegistry.m[key].windowStart = time.Now().Add(-1805 * time.Second)
+	corroborationRegistry.mu.Unlock()
+	assert.True(t, PeekAutoDisableCorroboration(ch, "deepseek-v4-flash", CorroborationClassStatusCode))
+	ready, count = RecordAutoDisableSignal(ch, "deepseek-v4-flash", CorroborationClassStatusCode)
+	assert.True(t, ready)
+	assert.Equal(t, 3, count)
+
+	// 超过完整兜底步长窗口（2101s）仍应判定过期
+	corroborationRegistry.mu.Lock()
+	corroborationRegistry.m[key].windowStart = time.Now().Add(-2101 * time.Second)
+	corroborationRegistry.mu.Unlock()
+	assert.Equal(t, 0, CorroborationCount(ch, "deepseek-v4-flash", CorroborationClassStatusCode))
+	assert.False(t, PeekAutoDisableCorroboration(ch, "deepseek-v4-flash", CorroborationClassStatusCode))
+}

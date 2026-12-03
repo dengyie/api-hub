@@ -211,6 +211,18 @@ func SanitizeChannelKey(key string) string {
 	return strings.TrimSpace(cleaned)
 }
 
+// sanitizeSingleChannelKeyForStorage 在单 Key 写库前剔除首尾残留空白与换行符（如 #327）；
+// 若 trim 后内部仍包含换行符，说明误将多 Key 数据以单 Key 形态写入，保留原值供运行时报错告警，不静默拼接销毁分隔符。
+func sanitizeSingleChannelKeyForStorage(isMultiKey bool, key string) string {
+	if isMultiKey || key == "" {
+		return key
+	}
+	if strings.ContainsAny(strings.TrimSpace(key), "\r\n") {
+		return key
+	}
+	return SanitizeChannelKey(key)
+}
+
 func (channel *Channel) GetKeys() []string {
 	if channel.Key == "" {
 		return []string{}
@@ -267,7 +279,7 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 		// 把它们拼成一条超长 key 发出去，上游回 401，而 401 在自动禁用状态码里，
 		// 于是这个渠道会被自动禁用。清洗前留一条日志，让这种坏数据可诊断，
 		// 而不是表现为一个毫无线索的「上游认证失败」。
-		if strings.ContainsAny(channel.Key, "\r\n") {
+		if strings.ContainsAny(strings.TrimSpace(channel.Key), "\r\n") {
 			logger.LogError(nil, fmt.Sprintf("channel #%d 标记为单 key，但 key 字段含换行符（疑似多 key 数据未开启多 key 模式），已合并为单条发送，请核对渠道配置", channel.Id))
 		}
 		return SanitizeChannelKey(channel.Key), 0, nil
@@ -797,6 +809,7 @@ func (channel *Channel) GetStatusCodeMapping() string {
 }
 
 func (channel *Channel) Insert() error {
+	channel.Key = sanitizeSingleChannelKeyForStorage(channel.ChannelInfo.IsMultiKey, channel.Key)
 	var err error
 	err = DB.Create(channel).Error
 	if err != nil {
@@ -807,6 +820,7 @@ func (channel *Channel) Insert() error {
 }
 
 func (channel *Channel) Update() error {
+	channel.Key = sanitizeSingleChannelKeyForStorage(channel.ChannelInfo.IsMultiKey, channel.Key)
 	// 面板保存渠道时会用它认识的字段**整体重写** setting JSON。后端已认识
 	// 但前端不渲染的开关（dto.PanelHiddenSettingKeys，如 v29.31 的
 	// reasoning_as_content）不在面板字段里，一次面板编辑就会把它们静默

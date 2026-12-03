@@ -272,4 +272,17 @@ func TestSessionTurnLimitGroupUnavailableAndPlanMissingAutoDisableContract(t *te
 		}, types.ErrorCodeDoRequestFailed)
 		assertNeverDisables(t, chProxy, "deepseek-v4-pro", errProxy, "前置本地代理拨号失败不得触发上游渠道自动禁用")
 	})
+
+	t.Run("#486 pre-content SSE refreshticket 40030 login expiry triggers corroborated subscription auto-disable", func(t *testing.T) {
+		const ch486 = 9317
+		defer loadbalancer.ResetCorroborationForChannel(ch486)
+
+		err486 := types.NewErrorWithStatusCode(&loadbalancer.StreamBrokenError{
+			ChannelID: ch486,
+			Reason:    `upstream_error_frame: {"error":{"message":"refreshticket errcode=40030（登录态失效，请重新打开做个小工具登录）","type":"minitool_error"}}`,
+		}, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+		assert.False(t, ShouldDisableChannelCorroborated(ch486, "deepseek-v4-flash", err486))
+		assert.False(t, ShouldDisableChannelCorroborated(ch486, "deepseek-v4-flash", err486))
+		assert.True(t, ShouldDisableChannelCorroborated(ch486, "deepseek-v4-flash", err486))
+	})
 }

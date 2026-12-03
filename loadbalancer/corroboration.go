@@ -111,9 +111,28 @@ func corroborationBucketModel(class, modelName string) string {
 // 必须由 Record / Peek / Count **三方共用同一份实现**：三处各自算窗口时，
 // 任何一处漏掉过期判定都会让「窗口语义」在读写两侧分叉。
 func corroborationWindow() time.Duration {
-	window := time.Duration(GetPolicy().Default.Breaker.AutoDisableCorroborationWindowSecondsOrDefault()) * time.Second
+	return corroborationWindowForChannel(0)
+}
+
+// corroborationWindowForChannel 返回渠道对应的佐证步长窗口。
+// 若通道自身熔断冷却会随 escalation_cap 递增超过默认佐证窗口，自动抬升到
+// cooldown * (escalation_cap + 1)，避免「半开冷却长于佐证窗口」造成计数永远在
+// 1/3 与 2/3 间循环重置的死锁（2026-12-03 #471/#469 实证）。
+func corroborationWindowForChannel(channelID int) time.Duration {
+	policy := GetPolicy()
+	window := time.Duration(policy.Default.Breaker.AutoDisableCorroborationWindowSecondsOrDefault()) * time.Second
 	if window <= 0 {
-		return 10 * time.Minute
+		window = 10 * time.Minute
+	}
+	if !policy.Enabled {
+		return window
+	}
+	resolved := policy.Resolve(channelID)
+	if cooldownSec := resolved.Breaker.CooldownSeconds; cooldownSec > 0 {
+		minStepWindow := time.Duration(cooldownSec*(resolved.Breaker.EscalationCapOrDefault()+1)) * time.Second
+		if minStepWindow > window {
+			window = minStepWindow
+		}
 	}
 	return window
 }
@@ -155,7 +174,11 @@ func RecordAutoDisableSignal(channelID int, modelName, class string) (ready bool
 	if threshold <= 1 {
 		return true, 1
 	}
-	window := corroborationWindow()
+	window := corroborationWindowForChannel(channelID)
+	evictWindow := window
+	if defaultWin := corroborationWindow(); defaultWin > evictWindow {
+		evictWindow = defaultWin
+	}
 
 	key := corroborationKey(channelID, corroborationBucketModel(class, modelName), class)
 	now := time.Now()
@@ -174,7 +197,7 @@ func RecordAutoDisableSignal(channelID int, modelName, class string) (ready bool
 	// 的键一条也删不掉，map 会一直长到攻击停止为止。
 	if len(corroborationRegistry.m) > corroborationEvictThreshold {
 		for k, st := range corroborationRegistry.m {
-			if now.Sub(st.windowStart) > window {
+			if now.Sub(st.windowStart) > evictWindow {
 				delete(corroborationRegistry.m, k)
 			}
 		}
@@ -197,6 +220,9 @@ func RecordAutoDisableSignal(channelID int, modelName, class string) (ready bool
 	if st == nil || now.Sub(st.windowStart) > window {
 		st = &corroborationState{windowStart: now}
 		corroborationRegistry.m[key] = st
+	} else {
+		// 同桶连续失败按滑动步长续期，避免递增退避拉长间隔后每次在阈值前被清零。
+		st.windowStart = now
 	}
 	st.count++
 	return st.count >= threshold, st.count
@@ -293,7 +319,7 @@ func ResetCorroborationForChannel(channelID int) {
 // 「1/3」，禁用闸门永远打不开，熔断升级到 #17/#18/#19 仍然 1/3。
 func CorroborationCount(channelID int, modelName, class string) int {
 	key := corroborationKey(channelID, corroborationBucketModel(class, modelName), class)
-	window := corroborationWindow()
+	window := corroborationWindowForChannel(channelID)
 	now := time.Now()
 	corroborationRegistry.mu.Lock()
 	defer corroborationRegistry.mu.Unlock()

@@ -402,4 +402,12 @@ func TestSessionTurnLimitAndModelUnavailableProduction(t *testing.T) {
 	}, http.StatusServiceUnavailable)
 	assert.True(t, IsUpstreamRelayError(ch445))
 	assert.False(t, IsUpstreamModelUnavailableError(ch445))
+
+	// 2026-12-03 #486 前置 SSE 登录态失效（refreshticket errcode=40030）
+	ch486 := types.NewErrorWithStatusCode(&StreamBrokenError{
+		ChannelID: 486,
+		Reason:    `upstream_error_frame: {"error":{"message":"refreshticket errcode=40030（登录态失效，请重新打开做个小工具登录）","type":"minitool_error"}}`,
+	}, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	assert.True(t, IsUpstreamSubscriptionInvalidError(ch486))
+	assert.True(t, IsUpstreamPermissionError(ch486))
 }

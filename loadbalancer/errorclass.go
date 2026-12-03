@@ -479,7 +479,11 @@ func IsUpstreamSubscriptionInvalidError(err *types.NewAPIError) bool {
 		// 渠道 3h 内 11 次 402 在熔断与回池之间打转，最后靠人工禁用。带主语
 		// "has no active subscription" 才认，裸 "no active subscription" 可能是
 		// 文档或提示片段。
-		strings.Contains(msg, "has no active subscription")
+		strings.Contains(msg, "has no active subscription") ||
+		// 2026-12-03 生产实测（渠道 #486）：前置 SSE 错误帧返回
+		// `refreshticket errcode=40030（登录态失效，请重新打开做个小工具登录）`。
+		strings.Contains(msg, "登录态失效") ||
+		strings.Contains(msg, "errcode=40030")
 }
 
 // isUpstreamSubscriptionInvalidCode 识别上游报文里结构化的订阅失效错误码。

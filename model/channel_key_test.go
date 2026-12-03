@@ -101,6 +101,15 @@ func TestGetNextEnabledKeySingleKeyWithEmbeddedNewlinesStillReturnsOneKey(t *tes
 	assert.Equal(t, "sk-ask-b", key)
 }
 
+func TestSanitizeSingleChannelKeyForStorage(t *testing.T) {
+	assert.Equal(t, "sk-clean", sanitizeSingleChannelKeyForStorage(false, "sk-clean\n"))
+	assert.Equal(t, "sk-clean", sanitizeSingleChannelKeyForStorage(false, "  sk-clean\r\n "))
+	assert.Equal(t, "sk-a\nsk-b\n", sanitizeSingleChannelKeyForStorage(false, "sk-a\nsk-b\n"),
+		"内部含换行的疑似多 key 脏数据写库时不得静默拼接")
+	assert.Equal(t, "sk-first\nsk-second\n", sanitizeSingleChannelKeyForStorage(true, "sk-first\nsk-second\n"),
+		"多 key 模式保持原换行分隔")
+}
+
 // 多 key 渠道：清洗后每次拿到的都必须是一条**完整且独立**的 key。
 //
 // 这条断言针对的回归是：清洗规则哪天退化成「把整个 key 字段的换行全删掉」，

@@ -85,6 +85,11 @@ func ClassifyBreakerEffect(err *types.NewAPIError) (BreakerEffectType, time.Time
 	if loadbalancer.IsEOLError(err) {
 		return BreakerEOL, time.Time{}
 	}
+	// 上游凭据/登录态/订阅明确失效（即使包装在 StreamBrokenError 中）必须优先归为凭据权限熔断，
+	// 避免仅按流中断处理。
+	if loadbalancer.IsUpstreamSubscriptionInvalidError(err) {
+		return BreakerPermission, time.Time{}
+	}
 	if loadbalancer.IsStreamBroken(err) {
 		return BreakerStreamBroken, time.Time{}
 	}

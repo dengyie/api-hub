@@ -818,4 +818,15 @@ func TestContextualReasoningHydrationOpaque400(t *testing.T) {
 		assert.False(t, decision.IsPreStreamNonTTFT)
 		assert.False(t, loadbalancer.IsUpstreamRelayError(err))
 	})
+
+	t.Run("#486 pre-content SSE refreshticket login expiry routes to BreakerPermission", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		err := types.NewErrorWithStatusCode(&loadbalancer.StreamBrokenError{
+			ChannelID: 486,
+			Reason:    `upstream_error_frame: {"error":{"message":"refreshticket errcode=40030（登录态失效，请重新打开做个小工具登录）","type":"minitool_error"}}`,
+		}, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, "retry", decision.PolicyDecision.Action)
+		assert.Equal(t, BreakerPermission, decision.BreakerEffect)
+	})
 }
