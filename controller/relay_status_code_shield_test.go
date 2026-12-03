@@ -720,3 +720,41 @@ func TestChannelScopedToolCallStateLostStays400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Contains(t, w.Body.String(), "call_qGRzoQMDDF3pXgOX7gt6TFaw")
 }
+
+// #279 上游路由池无可用渠道被包装成 HTTP 403 + code=insufficient_user_quota 时，
+// 终态回包必须脱去 insufficient_user_quota 并盾标为 503；而本网关自己选路失败产出的
+// 503 + ErrorCodeNoAvailableChannel 则原样保留。
+func TestChannelScopedRoutingExhausted403RewrittenButLocal503Unchanged(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Set("use_channel", []string{"279"})
+
+	ch279 := types.WithOpenAIError(types.OpenAIError{
+		Code:    "insufficient_user_quota",
+		Message: "no channel is currently available",
+	}, http.StatusForbidden)
+	sanitized := sanitizeChannelScopedTerminalError(c, ch279)
+	applyRelayTerminalStatusShield(c, sanitized)
+	writeRelayTerminalError(c, nil, types.RelayFormatOpenAI, sanitized)
+
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	body := w.Body.String()
+	assert.NotContains(t, body, "insufficient_user_quota")
+	assert.Contains(t, body, "上游渠道当前暂无可用下游实例")
+
+	w2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(w2)
+	c2.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c2.Set("use_channel", []string{"279"})
+
+	localNoChannel := types.NewErrorWithStatusCode(
+		errors.New("分组 default 下模型 gpt-test 的可用渠道不存在（retry）"),
+		types.ErrorCodeNoAvailableChannel,
+		http.StatusServiceUnavailable,
+	)
+	sanitizedLocal := sanitizeChannelScopedTerminalError(c2, localNoChannel)
+	require.Same(t, localNoChannel, sanitizedLocal)
+}

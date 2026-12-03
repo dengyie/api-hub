@@ -53,6 +53,8 @@ const (
 		"这不是你的账户额度问题，请稍后重试；若持续出现请联系管理员补充上游渠道额度。"
 	upstreamChannelAccountMessage = "上游渠道账号鉴权或分组权限异常，网关已自动尝试其它渠道，但当前分组下暂时没有能服务该模型的可用渠道。" +
 		"这不是你的 API 凭据问题，请稍后重试；若持续出现请联系管理员检查上游渠道。"
+	upstreamChannelRoutingExhaustedMessage = "上游渠道当前暂无可用下游实例，网关已自动尝试其它渠道，但当前分组下暂时没有能服务该模型的可用渠道。" +
+		"这不是你的账户额度或凭据问题，请稍后重试。"
 )
 
 // sanitizeChannelScopedTerminalError 在回给客户端的最后一跳，把「渠道账号级」
@@ -82,6 +84,11 @@ func sanitizeChannelScopedTerminalError(c *gin.Context, newAPIError *types.NewAP
 	switch {
 	case loadbalancer.IsUpstreamQuotaError(newAPIError):
 		message = upstreamChannelQuotaMessage
+	case loadbalancer.IsRoutingExhaustedError(newAPIError) &&
+		(newAPIError.StatusCode == http.StatusForbidden ||
+			newAPIError.StatusCode == http.StatusUnauthorized ||
+			newAPIError.GetErrorCode() == types.ErrorCodeInsufficientUserQuota):
+		message = upstreamChannelRoutingExhaustedMessage
 	case loadbalancer.IsUpstreamPermissionError(newAPIError) || newAPIError.StatusCode == http.StatusUnauthorized:
 		message = upstreamChannelAccountMessage
 	default:

@@ -484,6 +484,11 @@ func IsUpstreamPermissionError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
+	// 上游路由池无可用渠道（如 #279 返回 HTTP 403 + "no channel is currently available"）
+	// 属于瞬时路由池耗尽而非渠道凭据/分组权限缺陷，必须让位于 IsRoutingExhaustedError / IsUpstreamRelayError。
+	if IsRoutingExhaustedError(err) {
+		return false
+	}
 	if err.StatusCode == http.StatusForbidden {
 		return true
 	}
@@ -655,6 +660,9 @@ func IsUpstreamRelayError(err *types.NewAPIError) bool {
 	}
 	if IsUpstreamSessionTurnLimitError(err) {
 		return false
+	}
+	if IsRoutingExhaustedError(err) {
+		return true
 	}
 	if IsThinkingModeHistoryError(err) {
 		return true

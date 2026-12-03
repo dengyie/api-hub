@@ -483,6 +483,8 @@ func TestRoutingExhaustedNoChannelCurrentlyAvailableAndGetChannelFailed(t *testi
 	}, http.StatusForbidden)
 	assert.True(t, IsRoutingExhaustedError(ch279), "#279 路由池无可用渠道必须识别为 RoutingExhausted")
 	assert.False(t, IsUpstreamQuotaError(ch279), "#279 即使带 code=insufficient_user_quota 也绝不能判成渠道欠费")
+	assert.False(t, IsUpstreamPermissionError(ch279), "#279 路由池无可用渠道不得归入渠道权限错误")
+	assert.True(t, IsUpstreamRelayError(ch279), "#279 路由池无可用渠道应统一归入上游中继瞬时故障")
 	assert.False(t, IsUpstreamModelUnavailableError(ch279))
 
 	ch248 := types.WithOpenAIError(types.OpenAIError{
@@ -491,6 +493,16 @@ func TestRoutingExhaustedNoChannelCurrentlyAvailableAndGetChannelFailed(t *testi
 	}, http.StatusInternalServerError)
 	assert.True(t, IsRoutingExhaustedError(ch248), "#248 get_channel_failed 必须识别为 RoutingExhausted")
 	assert.False(t, IsUpstreamQuotaError(ch248))
+	assert.False(t, IsUpstreamPermissionError(ch248))
+	assert.True(t, IsUpstreamRelayError(ch248))
+
+	ch248BadReq := types.WithOpenAIError(types.OpenAIError{
+		Code:    "get_channel_failed",
+		Message: "可用渠道不存在",
+	}, http.StatusBadRequest)
+	assert.True(t, IsRoutingExhaustedError(ch248BadReq), "#248 400 + get_channel_failed 也必须识别为 RoutingExhausted")
+	assert.False(t, IsUpstreamPermissionError(ch248BadReq))
+	assert.True(t, IsUpstreamRelayError(ch248BadReq), "#248 400 无 bad response status code 包装时仍需归入上游中继故障以触发重试")
 
 	// 反向守卫：真实余额不足不得被放过
 	realQuotaErr := types.WithOpenAIError(types.OpenAIError{

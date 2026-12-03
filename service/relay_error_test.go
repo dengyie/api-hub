@@ -848,4 +848,25 @@ func TestContextualReasoningHydrationOpaque400(t *testing.T) {
 		assert.Equal(t, "retry", decision.PolicyDecision.Action)
 		assert.Equal(t, BreakerPermission, decision.BreakerEffect)
 	})
+
+	t.Run("#279 and #248 routing exhaustion route to BreakerRelay and upstream_relay_error", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ch279 := types.WithOpenAIError(types.OpenAIError{
+			Code:    "insufficient_user_quota",
+			Message: "no channel is currently available",
+		}, http.StatusForbidden)
+		d279 := EvaluateRelayFailure(c, ch279, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}, d279.PolicyDecision)
+		assert.Equal(t, BreakerRelay, d279.BreakerEffect)
+
+		for _, status := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+			ch248 := types.WithOpenAIError(types.OpenAIError{
+				Code:    "get_channel_failed",
+				Message: "可用渠道不存在",
+			}, status)
+			d248 := EvaluateRelayFailure(c, ch248, 2)
+			assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}, d248.PolicyDecision)
+			assert.Equal(t, BreakerRelay, d248.BreakerEffect)
+		}
+	})
 }
