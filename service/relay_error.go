@@ -80,7 +80,7 @@ func ClassifyBreakerEffect(err *types.NewAPIError) (BreakerEffectType, time.Time
 		return BreakerRateLimit, time.Time{}
 	}
 	if loadbalancer.IsCurfewError(err) {
-		return BreakerCurfew, loadbalancer.CurfewEndTime(time.Now())
+		return BreakerCurfew, loadbalancer.CurfewEndTimeForError(err, time.Now())
 	}
 	if loadbalancer.IsEOLError(err) {
 		return BreakerEOL, time.Time{}
@@ -234,8 +234,8 @@ func DecideTaskRetry(c *gin.Context, taskErr *dto.TaskError, retryTimes int) Pol
 	switch {
 	// 宵禁 403 换渠道重试（不能直接返回给客户端），但仍受重试预算约束，
 	// 避免所有渠道都宵禁时无限循环。
-	case taskErr != nil && taskErr.StatusCode == 403 &&
-		(strings.Contains(taskErr.Message, "system_curfew") || strings.Contains(taskErr.Message, "宵禁")):
+	case taskErr != nil && taskErr.StatusCode == http.StatusForbidden &&
+		loadbalancer.IsCurfewMessage(taskErr.Message):
 		if retryTimes <= 0 {
 			stop.Reason, stop.Source = "attempt_budget_exhausted", "global"
 			return stop
@@ -451,6 +451,10 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	// 智能负载：上游路由/会话头缺失（部分网关剥离 x-opencode-session 返回 400，换渠道重试）
 	if loadbalancer.IsUpstreamRoutingError(err) {
 		return PolicyDecision{Action: "retry", Reason: "upstream_routing_error", Source: "loadbalancer"}
+	}
+	// 宵禁/时段限制 403：换渠道重试（定时熔断到下次开放时刻），保留专有 reason。
+	if loadbalancer.IsCurfewError(err) {
+		return PolicyDecision{Action: "retry", Reason: "curfew_retry", Source: "loadbalancer"}
 	}
 	// 智能负载：上游渠道权限受限/分组无权访问/TokenPlan不支持（换渠道重试）
 	if loadbalancer.IsUpstreamPermissionError(err) {

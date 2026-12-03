@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/dengyie/apihub/relaykit/types"
 	"github.com/stretchr/testify/assert"
@@ -410,4 +411,38 @@ func TestSessionTurnLimitAndModelUnavailableProduction(t *testing.T) {
 	}, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 	assert.True(t, IsUpstreamSubscriptionInvalidError(ch486))
 	assert.True(t, IsUpstreamPermissionError(ch486))
+}
+
+// TestCurfewErrorAndDynamicEndTime 覆盖 #319 生产误禁事故：
+// 上游返回 HTTP 403 "当前分组本时段不可调用，可调用时段为：09:00~18:00"。
+// 分类器必须识别时段限制并按可调用窗口起始时刻计算恢复时间，而非回落早 8 点或被当作 403 永久禁用。
+func TestCurfewErrorAndDynamicEndTime(t *testing.T) {
+	loc := shanghaiLocation()
+	ch319 := newTextError("当前分组本时段不可调用，可调用时段为：09:00~18:00", http.StatusForbidden)
+	assert.True(t, IsCurfewError(ch319), "#319 可调用时段限制必须识别为宵禁类错误")
+
+	// 反向守卫：非 403 不应归类为 Curfew
+	assert.False(t, IsCurfewError(newTextError("当前分组本时段不可调用，可调用时段为：09:00~18:00", http.StatusBadRequest)))
+	assert.False(t, IsCurfewError(newTextError("当前分组本时段不可调用，可调用时段为：09:00~18:00", http.StatusInternalServerError)))
+
+	// 晚间 21:54 -> 次日 09:00
+	nightNow := time.Date(2026, 12, 3, 21, 54, 29, 0, loc)
+	assert.Equal(t, time.Date(2026, 12, 4, 9, 0, 0, 0, loc), CurfewEndTimeForError(ch319, nightNow))
+
+	// 凌晨 02:30 -> 当日 09:00
+	dawnNow := time.Date(2026, 12, 4, 2, 30, 0, 0, loc)
+	assert.Equal(t, time.Date(2026, 12, 4, 9, 0, 0, 0, loc), CurfewEndTimeForError(ch319, dawnNow))
+
+	// 刚过开放时刻 09:01 仍被拒收 -> 短避让 2 分钟，不得误睡 24 小时
+	skewNow := time.Date(2026, 12, 4, 9, 1, 0, 0, loc)
+	assert.Equal(t, skewNow.Add(2*time.Minute), CurfewEndTimeForError(ch319, skewNow))
+
+	// 传统宵禁区间 00:00-8:00 仍取 08:00
+	legacyCurfew := newTextError("system_curfew: 00:00-8:00 宵禁", http.StatusForbidden)
+	assert.True(t, IsCurfewError(legacyCurfew))
+	assert.Equal(t, time.Date(2026, 12, 4, 8, 0, 0, 0, loc), CurfewEndTimeForError(legacyCurfew, dawnNow))
+
+	// 无时间范围文案回落默认早 8 点
+	noRange := newTextError("provider_code=system_curfew", http.StatusForbidden)
+	assert.Equal(t, time.Date(2026, 12, 4, 8, 0, 0, 0, loc), CurfewEndTimeForError(noRange, dawnNow))
 }

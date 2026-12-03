@@ -527,8 +527,24 @@ func TestEvaluateRelayFailure(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		err := types.NewOpenAIError(errors.New("system_curfew: 00:00-8:00 账号宵禁"), types.ErrorCodeBadResponseStatusCode, http.StatusForbidden)
 		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, "retry", decision.PolicyDecision.Action)
+		assert.Equal(t, "curfew_retry", decision.PolicyDecision.Reason)
 		assert.Equal(t, BreakerCurfew, decision.BreakerEffect)
 		assert.False(t, decision.CurfewUntil.IsZero())
+	})
+
+	t.Run("#319 callable window curfew 403 sets curfew_retry and dynamic wake-up", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		err := types.NewOpenAIError(errors.New("当前分组本时段不可调用，可调用时段为：09:00~18:00"), types.ErrorCodeBadResponseStatusCode, http.StatusForbidden)
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, "retry", decision.PolicyDecision.Action)
+		assert.Equal(t, "curfew_retry", decision.PolicyDecision.Reason)
+		assert.Equal(t, BreakerCurfew, decision.BreakerEffect)
+		loc, _ := time.LoadLocation("Asia/Shanghai")
+		if loc == nil {
+			loc = time.FixedZone("CST", 8*3600)
+		}
+		assert.Equal(t, 9, decision.CurfewUntil.In(loc).Hour())
 	})
 
 	t.Run("unsupported param extracts learned param and retries", func(t *testing.T) {
@@ -674,6 +690,7 @@ func TestDecideTaskRetry(t *testing.T) {
 		assert.Equal(t, "status_not_retryable", decision.Reason)
 	}
 	assert.Equal(t, "curfew_retry", DecideTaskRetry(c, &dto.TaskError{StatusCode: http.StatusForbidden, Message: "system_curfew"}, 3).Reason)
+	assert.Equal(t, "curfew_retry", DecideTaskRetry(c, &dto.TaskError{StatusCode: http.StatusForbidden, Message: "当前分组本时段不可调用，可调用时段为：09:00~18:00"}, 3).Reason)
 	assert.Equal(t, "attempt_budget_exhausted", DecideTaskRetry(c, &dto.TaskError{StatusCode: http.StatusForbidden, Message: "system_curfew"}, 0).Reason)
 }
 

@@ -274,6 +274,11 @@ func classifyAutoDisable(channelId int, err *types.NewAPIError) autoDisableVerdi
 	if loadbalancer.IsSelfHealingQuotaError(err) {
 		return autoDisableVerdict{}
 	}
+	// 时段限制/宵禁 403（如 system_curfew、09:00~18:00 可调用时段）：到点自动恢复，
+	// 交给 BreakerCurfew 定时熔断到下次开放时刻，绝不可触发不可逆自动禁用（#319 生产实证）。
+	if loadbalancer.IsCurfewError(err) {
+		return autoDisableVerdict{}
+	}
 	// 上游订阅失效是确定性失效：火山方舟 CodingPlan 过期（HTTP 400 +
 	// InvalidSubscription，2026-11-15 渠道 #365 生产故障）必须人工换 key/
 	// 续订才恢复。它不会自愈，留在池子里等于每个请求白烧一轮换渠道重试。

@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,15 +31,26 @@ import (
 // 字母，裸子串会把无关错误误判成限流。
 var rateLimitUnitRe = regexp.MustCompile(`\b(?:rpm|tpm)\b`)
 
-// IsCurfewError 判断是否为"宵禁"类 403 错误（00:00-8:00 服务不可用）。
-// 这类渠道需要熔断到早 8 点，而不是常规的几分钟冷却。
+var (
+	callableWindowRe = regexp.MustCompile(`可调用时段[^0-9]{0,8}(\d{1,2}):(\d{2})\s*[~～\-至到]\s*(\d{1,2}):(\d{2})`)
+	curfewRangeRe    = regexp.MustCompile(`(\d{1,2}):(\d{2})\s*[~～\-至到]\s*(\d{1,2}):(\d{2})`)
+)
+
+// IsCurfewMessage 判断错误文本是否属于按营业/宵禁时段限流的服务不可用提示。
+func IsCurfewMessage(msg string) bool {
+	return strings.Contains(msg, "system_curfew") ||
+		strings.Contains(msg, "宵禁") ||
+		strings.Contains(msg, "本时段不可调用") ||
+		strings.Contains(msg, "可调用时段")
+}
+
+// IsCurfewError 判断是否为"宵禁/时段限制"类 403 错误（如 00:00-8:00 宵禁或 09:00~18:00 可调用时段）。
+// 这类渠道需要定时熔断到下次开放时刻，而不是常规的几分钟冷却或不可逆自动禁用。
 func IsCurfewError(err *types.NewAPIError) bool {
-	if err == nil || err.StatusCode != 403 {
+	if err == nil || err.StatusCode != http.StatusForbidden {
 		return false
 	}
-	msg := err.Error()
-	// provider_code=system_curfew 或中文"宵禁"提示
-	return strings.Contains(msg, "system_curfew") || strings.Contains(msg, "宵禁")
+	return IsCurfewMessage(err.Error())
 }
 
 // IsEOLError 判断是否为模型已下线 (End of Life) 或永久不可用错误（410 Gone 等）。
@@ -56,22 +68,77 @@ func IsEOLError(err *types.NewAPIError) bool {
 		strings.Contains(msg, "has reached its end of life")
 }
 
-// CurfewEndTime 计算宵禁结束时间（上海时间早 8 点）。
-// 如果现在已过早 8 点，返回次日早 8 点。
-func CurfewEndTime(now time.Time) time.Time {
-	// 上海时区
+func parseClockPair(hourStr, minStr string) (int, int, bool) {
+	h, err := strconv.Atoi(hourStr)
+	if err != nil {
+		return 0, 0, false
+	}
+	m, err := strconv.Atoi(minStr)
+	if err != nil {
+		return 0, 0, false
+	}
+	if h == 24 && m == 0 {
+		return 0, 0, true
+	}
+	if h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, 0, false
+	}
+	return h, m, true
+}
+
+func shanghaiLocation() *time.Location {
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	if loc == nil {
 		loc = time.FixedZone("CST", 8*3600)
 	}
+	return loc
+}
+
+func nextShanghaiClockTime(now time.Time, hour, minute int) time.Time {
+	loc := shanghaiLocation()
 	nowShanghai := now.In(loc)
-	// 当天早 8 点
+	target := time.Date(nowShanghai.Year(), nowShanghai.Month(), nowShanghai.Day(), hour, minute, 0, 0, loc)
+	if nowShanghai.Before(target) {
+		return target
+	}
+	// 刚过开放时刻 5 分钟内仍被上游拒收（时钟微小偏差），短避让 2 分钟，避免误睡 24 小时。
+	if nowShanghai.Before(target.Add(5 * time.Minute)) {
+		return now.In(loc).Add(2 * time.Minute)
+	}
+	return target.Add(24 * time.Hour)
+}
+
+// CurfewEndTime 计算默认宵禁结束时间（上海时间早 8 点）。
+// 如果现在已过早 8 点，返回次日早 8 点。
+func CurfewEndTime(now time.Time) time.Time {
+	loc := shanghaiLocation()
+	nowShanghai := now.In(loc)
 	end := time.Date(nowShanghai.Year(), nowShanghai.Month(), nowShanghai.Day(), 8, 0, 0, 0, loc)
 	if !nowShanghai.Before(end) {
-		// 已过早 8 点，取次日
 		end = end.Add(24 * time.Hour)
 	}
 	return end
+}
+
+// CurfewEndTimeForError 结合上游报文动态解析下次恢复时刻：
+// 1. 若含“可调用时段 XX:XX~YY:YY”，取起始时刻 XX:XX 作为下次开放时刻；
+// 2. 否则若含宵禁区间 “XX:XX-YY:YY”，取结束时刻 YY:YY；
+// 3. 均未命中或时间非法时回落到默认 CurfewEndTime（早 8 点）。
+func CurfewEndTimeForError(err *types.NewAPIError, now time.Time) time.Time {
+	if err != nil {
+		msg := err.Error()
+		if m := callableWindowRe.FindStringSubmatch(msg); len(m) == 5 {
+			if h, min, ok := parseClockPair(m[1], m[2]); ok {
+				return nextShanghaiClockTime(now, h, min)
+			}
+		}
+		if m := curfewRangeRe.FindStringSubmatch(msg); len(m) == 5 {
+			if h, min, ok := parseClockPair(m[3], m[4]); ok {
+				return nextShanghaiClockTime(now, h, min)
+			}
+		}
+	}
+	return CurfewEndTime(now)
 }
 
 // hasSubMinuteOrConcurrencySignal 识别属于瞬时秒/分钟级频次或并发槽位限制的措辞，

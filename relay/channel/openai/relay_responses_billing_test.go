@@ -414,4 +414,56 @@ func TestOaiResponsesStreamHandlerDoesNotRecordInterruptedUsageOnCreatedOnlyEOF(
 		require.NotNil(t, info.InterruptedStreamUsage, "已交付可见文本的断流必须保留部分用量给 controller 结算")
 		assert.Greater(t, info.InterruptedStreamUsage.CompletionTokens, 0)
 	})
+
+	t.Run("malformed JSON first frame before EOF leaves InterruptedStreamUsage nil", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		c.Set(common.RequestIdKey, "responses-malformed-first-eof")
+
+		info := &relaycommon.RelayInfo{
+			DisablePing:     true,
+			OriginModelName: "gpt-6.1-sol",
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-6.1-sol"},
+		}
+		info.SetEstimatePromptTokens(5000)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(
+				"data: {\"type\":\"response.output_text.delta\",\"del\n\n",
+			)),
+			Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		}
+
+		_, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.NotNil(t, apiErr)
+		assert.Greater(t, info.ReceivedVisibleContentBytes, 0, "截断 JSON 会触发 scanner 保守计字节")
+		assert.Nil(t, info.InterruptedStreamUsage, "未产出合法可计费内容时绝不能写入全零 InterruptedStreamUsage")
+	})
+
+	t.Run("created then malformed JSON before EOF leaves InterruptedStreamUsage nil", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		c.Set(common.RequestIdKey, "responses-created-malformed-eof")
+
+		info := &relaycommon.RelayInfo{
+			DisablePing:     true,
+			OriginModelName: "gpt-6.1-sol",
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-6.1-sol"},
+		}
+		info.SetEstimatePromptTokens(5000)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(
+				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_3\",\"status\":\"in_progress\"}}\n\n" +
+					"data: {\"type\":\"response.output_text.delta\",\"del\n\n",
+			)),
+			Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		}
+
+		_, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, info.InterruptedStreamUsage, "仅生命周期帧加后续截断 JSON 仍无有效产出，不得写入 InterruptedStreamUsage")
+	})
 }

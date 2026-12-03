@@ -110,20 +110,13 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	return a.usage
 }
 
-// HasBillableOutput reports whether the stream produced generated output
-// (text/tool deltas, completed built-in/image calls, visible delivered bytes, or
-// explicit non-zero upstream usage) before interruption. Structural lifecycle
-// events alone (response.created / response.in_progress) must not trigger
-// interrupted-stream settlement.
-func (a *ResponsesUsageAccumulator) HasBillableOutput() bool {
+// HasBillableToolOrImageOutput reports whether the stream observed any
+// completed built-in/custom tool call or generated image item.
+func (a *ResponsesUsageAccumulator) HasBillableToolOrImageOutput() bool {
 	if a == nil {
 		return false
 	}
-	if a.outputText.Len() > 0 || a.imageCounter.Count() > 0 ||
-		a.usage.PromptTokens > 0 || a.usage.CompletionTokens > 0 || a.usage.TotalTokens > 0 {
-		return true
-	}
-	if a.info != nil && a.info.ReceivedVisibleContentBytes > 0 {
+	if a.imageCounter.Count() > 0 {
 		return true
 	}
 	if a.info != nil && a.info.ResponsesUsageInfo != nil {
@@ -134,6 +127,22 @@ func (a *ResponsesUsageAccumulator) HasBillableOutput() bool {
 		}
 	}
 	return false
+}
+
+// HasBillableOutput reports whether the stream produced generated output
+// (text/tool deltas, completed built-in/image calls, or explicit non-zero
+// upstream usage) before interruption. Structural lifecycle events alone
+// (response.created / response.in_progress) and raw unparsed/malformed JSON
+// frames must not trigger interrupted-stream settlement.
+func (a *ResponsesUsageAccumulator) HasBillableOutput() bool {
+	if a == nil {
+		return false
+	}
+	if a.outputText.Len() > 0 ||
+		a.usage.PromptTokens > 0 || a.usage.CompletionTokens > 0 || a.usage.TotalTokens > 0 {
+		return true
+	}
+	return a.HasBillableToolOrImageOutput()
 }
 
 // ObserveResponsesOutcome records the protocol outcome of one Responses event

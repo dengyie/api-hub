@@ -7,6 +7,7 @@ import (
 
 	"github.com/dengyie/apihub/loadbalancer"
 	"github.com/dengyie/apihub/relaykit/types"
+	"github.com/dengyie/apihub/setting/operation_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -285,4 +286,36 @@ func TestSessionTurnLimitGroupUnavailableAndPlanMissingAutoDisableContract(t *te
 		assert.False(t, ShouldDisableChannelCorroborated(ch486, "deepseek-v4-flash", err486))
 		assert.True(t, ShouldDisableChannelCorroborated(ch486, "deepseek-v4-flash", err486))
 	})
+}
+
+// TestCurfewNeverAutoDisables 覆盖 #319 生产误禁：即便后台将 403 配入自动禁用状态码，
+// 宵禁/可调用时段限制类 403 也只走 BreakerCurfew 定时熔断，绝不得触发不可逆自动禁用。
+func TestCurfewNeverAutoDisables(t *testing.T) {
+	newCorroborationFixture(t, 3)
+
+	origCodes := operation_setting.AutomaticDisableStatusCodesToString()
+	require.NoError(t, operation_setting.AutomaticDisableStatusCodesFromString("401,403"))
+	t.Cleanup(func() {
+		require.NoError(t, operation_setting.AutomaticDisableStatusCodesFromString(origCodes))
+	})
+	require.True(t, operation_setting.ShouldDisableByStatusCode(http.StatusForbidden),
+		"前置条件：确保 403 已处于自动禁用状态码列表中，以验证 IsCurfewError 显式拦截有效")
+
+	const ch319, chLegacy = 9318, 9319
+	defer loadbalancer.ResetCorroborationForChannel(ch319)
+	defer loadbalancer.ResetCorroborationForChannel(chLegacy)
+
+	err319 := newProtocolError(
+		"当前分组本时段不可调用，可调用时段为：09:00~18:00",
+		types.ErrorCodeBadResponseStatusCode,
+		http.StatusForbidden,
+	)
+	assertNeverDisables(t, ch319, "gpt-5.6-luna", err319, "#319 可调用时段限制不得因 403 被永久自动禁用")
+
+	errLegacy := newProtocolError(
+		"provider_code=system_curfew: 00:00-8:00 宵禁",
+		types.ErrorCodeBadResponseStatusCode,
+		http.StatusForbidden,
+	)
+	assertNeverDisables(t, chLegacy, "gpt-6.1-sol", errLegacy, "传统宵禁 403 不得被永久自动禁用")
 }

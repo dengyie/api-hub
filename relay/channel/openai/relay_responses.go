@@ -130,7 +130,10 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		// 超时和客户端断开时都会结算同一份部分用量）。是否真的结算由 controller
 		// 在整轮重试失败后决定，避免重试成功时同一次请求结算两次。
 		if info != nil && accumulator.HasBillableOutput() {
-			info.RecordInterruptedUsage(accumulator.Finish())
+			usage := accumulator.Finish()
+			if usage != nil && (usage.TotalTokens > 0 || accumulator.HasBillableToolOrImageOutput()) {
+				info.RecordInterruptedUsage(usage)
+			}
 		}
 		return nil, streamErr
 	}
