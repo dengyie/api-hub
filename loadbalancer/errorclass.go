@@ -245,6 +245,11 @@ func IsUpstreamQuotaError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
+	// 上游中转站常将路由池无可用渠道包装为 HTTP 403 + code=insufficient_user_quota
+	// （如 #279 "no channel is currently available"），必须先于额度关键词/错误码判据让位。
+	if IsRoutingExhaustedError(err) {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
 	if !hasSubMinuteOrConcurrencySignal(msg) && hasExplicitPeriodicOrDepletedQuotaMessage(msg) {
 		return true
@@ -1155,18 +1160,27 @@ func IsRoutingExhaustedError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
-	// 机器可读码优先：本网关自己产出的这一类现在带 no_available_channel。
-	if err.GetErrorCode() == types.ErrorCodeNoAvailableChannel {
+	// 机器可读码优先：本网关自己产出的这一类现在带 no_available_channel；
+	// 部分上游中转站路由耗尽时则直接返回 get_channel_failed（如 #248）。
+	if err.GetErrorCode() == types.ErrorCodeNoAvailableChannel ||
+		strings.EqualFold(string(err.GetErrorCode()), "get_channel_failed") ||
+		strings.EqualFold(relayErrorCodeString(err.RelayError), "get_channel_failed") {
 		return true
 	}
-	// 上游透传的同款措辞（上游也是 new-api 家族），此时 error_code 由上游决定、
+	// 上游透传的同款措辞（上游也是 new-api/One-API 家族），此时 error_code 由上游决定、
 	// 未必是本码，只能回退到文本。中文上游走 zh-CN / zh-TW 模板或旧版
 	// 「当前分组 X 下对于模型 Y 无可用渠道」，只认英文会把它们当成渠道故障禁用。
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "no available channel for model") ||
 		strings.Contains(msg, "no available model instance") ||
+		strings.Contains(msg, "no channel is currently available") ||
+		strings.Contains(msg, "no channels available") ||
+		strings.Contains(msg, "no channel available") ||
 		strings.Contains(msg, "无可用渠道") ||
-		strings.Contains(msg, "無可用管道")
+		strings.Contains(msg, "無可用管道") ||
+		strings.Contains(msg, "可用渠道不存在") ||
+		strings.Contains(msg, "没有可用渠道") ||
+		strings.Contains(msg, "暂无可用渠道")
 }
 
 // BreakerScope 一次上游失效的熔断范围。

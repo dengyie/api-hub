@@ -2,6 +2,7 @@ package loadbalancer
 
 import (
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -123,11 +124,21 @@ type Tracker struct {
 	// 看到 inflight=0，并发上限形同虚设——这会打掉 v29.7 起对 #7 起作用的
 	// 过载保护。故熔断按模型、并发按渠道，两者刻意不共用一把键。
 	inflight map[int]*atomic.Int32
+	// proxyCooldowns 记录本地/前置代理（如 127.0.0.1:9101）的短周期不可达冷却窗口，
+	// 避免代理服务瞬时重启期间后续请求重复把首轮预算打在不可达代理上。
+	proxyMu        sync.RWMutex
+	proxyCooldowns map[string]time.Time
 }
 
+const (
+	defaultProxyDialCooldown = 30 * time.Second
+	maxTrackedProxyCooldowns = 256
+)
+
 var globalTracker = &Tracker{
-	breakers: make(map[breakerKey]*ChannelStats),
-	inflight: make(map[int]*atomic.Int32),
+	breakers:       make(map[breakerKey]*ChannelStats),
+	inflight:       make(map[int]*atomic.Int32),
+	proxyCooldowns: make(map[string]time.Time),
 }
 
 // GlobalTracker 返回全局跟踪器
@@ -333,6 +344,87 @@ func (t *Tracker) IsDegraded(channelID int, model string) bool {
 		s.degradedUntil.Store(0)
 	}
 	return false
+}
+
+func normalizeProxyHost(proxyHost string) string {
+	return strings.ToLower(strings.TrimSpace(proxyHost))
+}
+
+// MarkProxyUnreachable 将前置代理置入默认短周期冷却（30s），使跨请求后续选路优先绕开同一故障代理。
+func (t *Tracker) MarkProxyUnreachable(proxyHost string) {
+	t.MarkProxyUnreachableFor(proxyHost, defaultProxyDialCooldown)
+}
+
+// MarkProxyUnreachableFor 将前置代理置入指定时长 ttl 的不可达冷却；超出上限时先淘汰过期条目，仍超则丢弃最早到期条目。
+func (t *Tracker) MarkProxyUnreachableFor(proxyHost string, ttl time.Duration) {
+	key := normalizeProxyHost(proxyHost)
+	if !Enabled() || key == "" || ttl <= 0 {
+		return
+	}
+	now := time.Now()
+	t.proxyMu.Lock()
+	defer t.proxyMu.Unlock()
+	if t.proxyCooldowns == nil {
+		t.proxyCooldowns = make(map[string]time.Time)
+	}
+	if _, exists := t.proxyCooldowns[key]; !exists && len(t.proxyCooldowns) >= maxTrackedProxyCooldowns {
+		for k, exp := range t.proxyCooldowns {
+			if !now.Before(exp) {
+				delete(t.proxyCooldowns, k)
+			}
+		}
+		for len(t.proxyCooldowns) >= maxTrackedProxyCooldowns {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, exp := range t.proxyCooldowns {
+				if oldestKey == "" || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(t.proxyCooldowns, oldestKey)
+		}
+	}
+	t.proxyCooldowns[key] = now.Add(ttl)
+}
+
+// IsProxyUnreachable 判断指定前置代理是否仍处于不可达冷却窗口内。
+func (t *Tracker) IsProxyUnreachable(proxyHost string) bool {
+	key := normalizeProxyHost(proxyHost)
+	if !Enabled() || key == "" {
+		return false
+	}
+	t.proxyMu.RLock()
+	until, ok := t.proxyCooldowns[key]
+	t.proxyMu.RUnlock()
+	return ok && time.Now().Before(until)
+}
+
+// ClearProxyUnreachable 在代理拨号恢复成功时提前解除其不可达冷却（热路径无记录时只用读锁零写竞争）。
+func (t *Tracker) ClearProxyUnreachable(proxyHost string) {
+	key := normalizeProxyHost(proxyHost)
+	if key == "" {
+		return
+	}
+	t.proxyMu.RLock()
+	_, exists := t.proxyCooldowns[key]
+	t.proxyMu.RUnlock()
+	if !exists {
+		return
+	}
+	t.proxyMu.Lock()
+	delete(t.proxyCooldowns, key)
+	t.proxyMu.Unlock()
+}
+
+// ResetProxyCooldowns 清空所有前置代理冷却记录（供测试隔离清理）。
+func (t *Tracker) ResetProxyCooldowns() {
+	t.proxyMu.Lock()
+	t.proxyCooldowns = make(map[string]time.Time)
+	t.proxyMu.Unlock()
 }
 
 // Begin 请求开始：inflight +1，返回一个用于 End 的句柄。

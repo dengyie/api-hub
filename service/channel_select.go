@@ -404,7 +404,10 @@ func (r *channelCandidates) pickAvailable(mutexOnSkip bool) (*model.Channel, str
 			}
 			continue
 		}
-		if len(param.FailedProxyHosts) > 0 && param.HasFailedProxyHost(channel.GetSetting().Proxy) {
+		rawProxy := channel.GetSetting().Proxy
+		proxyUnreachable := (len(param.FailedProxyHosts) > 0 && param.HasFailedProxyHost(rawProxy)) ||
+			(rawProxy != "" && tracker.IsProxyUnreachable(common.ProxyEndpointKey(rawProxy)))
+		if proxyUnreachable {
 			if deadProxyFallback == nil {
 				deadProxyFallback, deadProxyGroup = channel, group
 			}

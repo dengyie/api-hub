@@ -1007,3 +1007,57 @@ func TestSelectRetryChannelDeprioritizesFailedProxyHostAndFallsBack(t *testing.T
 	require.NotNil(t, selected)
 	assert.Equal(t, siblingProxyID, selected.Id)
 }
+
+func TestSelectChannelForRequestSkipsGloballyCooledProxyAndRecoversOnClear(t *testing.T) {
+	db := setupChannelSelectTest(t)
+	common.MemoryCacheEnabled = false
+	const modelName = "test-global-proxy-cooldown-model"
+
+	loadbalancer.SetPolicy(&loadbalancer.Policy{
+		Enabled: true,
+		Default: loadbalancer.ChannelPolicy{
+			MaxInflight: 8,
+			Breaker:     loadbalancer.BreakerPolicy{FailureThreshold: 5, CooldownSeconds: 60, HalfOpenProbes: 1},
+		},
+	})
+	loadbalancer.GlobalTracker().ResetProxyCooldowns()
+	t.Cleanup(func() {
+		loadbalancer.GlobalTracker().ResetProxyCooldowns()
+		loadbalancer.SetPolicy(&loadbalancer.Policy{Enabled: false})
+	})
+
+	const proxyHighID, directLowID = 7411, 7412
+	createTestChannelForSelectWeighted(t, db, proxyHighID, "default", modelName, 1000)
+	createTestChannelForSelectWeighted(t, db, directLowID, "default", modelName, 0)
+
+	var ch model.Channel
+	require.NoError(t, db.First(&ch, proxyHighID).Error)
+	ch.SetSetting(kitdto.ChannelSettings{Proxy: "socks5://user:pass@127.0.0.1:9101"})
+	require.NoError(t, db.Model(&ch).Update("setting", ch.Setting).Error)
+
+	// 标记 127.0.0.1:9101 全局不可达后，全新请求（FailedProxyHosts 为空）应直接绕开高优代理渠道。
+	loadbalancer.GlobalTracker().MarkProxyUnreachableFor("127.0.0.1:9101", 5*time.Second)
+
+	cFresh, retryFresh := newSelectRetryParam(modelName, nil)
+	selected, _, selErr := SelectChannelForRequest(cFresh, modelName, retryFresh)
+	require.Nil(t, selErr)
+	require.NotNil(t, selected)
+	assert.Equal(t, directLowID, selected.Id, "全局代理冷却期间新请求应优先直选直连渠道")
+
+	// 若直连渠道不可用，仍兜底回 proxyHighID 探活而非误报无可用渠道。
+	cRetry, retryOnlyProxy := newSelectRetryParam(modelName, nil)
+	cRetry.Set("use_channel", []string{fmt.Sprintf("%d", directLowID)})
+	retryOnlyProxy.SetRetry(1)
+	selected, _, err := SelectRetryChannel(retryOnlyProxy)
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, proxyHighID, selected.Id)
+
+	// 一旦恢复成功清除冷却，后续新请求立即恢复选中高优代理渠道。
+	loadbalancer.GlobalTracker().ClearProxyUnreachable("127.0.0.1:9101")
+	cAfterClear, retryAfterClear := newSelectRetryParam(modelName, nil)
+	selected, _, selErr = SelectChannelForRequest(cAfterClear, modelName, retryAfterClear)
+	require.Nil(t, selErr)
+	require.NotNil(t, selected)
+	assert.Equal(t, proxyHighID, selected.Id)
+}

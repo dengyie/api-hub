@@ -471,3 +471,32 @@ func TestCurfewErrorAndDynamicEndTime(t *testing.T) {
 	assert.True(t, IsCurfewError(ambiguous))
 	assert.Equal(t, time.Date(2026, 12, 4, 8, 0, 0, 0, loc), CurfewEndTimeForError(ambiguous, nightNow))
 }
+
+// TestRoutingExhaustedNoChannelCurrentlyAvailableAndGetChannelFailed 覆盖 #279 与 #248 生产误判：
+// 上游中转站常把路由池无可用渠道包装成 HTTP 403 + code=insufficient_user_quota ("no channel is currently available")
+// 或 HTTP 500 + code=get_channel_failed ("可用渠道不存在")。前者若不先让位于 IsRoutingExhaustedError，
+// 会被误认成渠道欠费并攒够 3/3 佐证把渠道整条摘掉。
+func TestRoutingExhaustedNoChannelCurrentlyAvailableAndGetChannelFailed(t *testing.T) {
+	ch279 := types.WithOpenAIError(types.OpenAIError{
+		Code:    "insufficient_user_quota",
+		Message: "no channel is currently available",
+	}, http.StatusForbidden)
+	assert.True(t, IsRoutingExhaustedError(ch279), "#279 路由池无可用渠道必须识别为 RoutingExhausted")
+	assert.False(t, IsUpstreamQuotaError(ch279), "#279 即使带 code=insufficient_user_quota 也绝不能判成渠道欠费")
+	assert.False(t, IsUpstreamModelUnavailableError(ch279))
+
+	ch248 := types.WithOpenAIError(types.OpenAIError{
+		Code:    "get_channel_failed",
+		Message: "分组 free 下模型 z-ai/glm-5.3-flash 的可用渠道不存在（retry）",
+	}, http.StatusInternalServerError)
+	assert.True(t, IsRoutingExhaustedError(ch248), "#248 get_channel_failed 必须识别为 RoutingExhausted")
+	assert.False(t, IsUpstreamQuotaError(ch248))
+
+	// 反向守卫：真实余额不足不得被放过
+	realQuotaErr := types.WithOpenAIError(types.OpenAIError{
+		Code:    "insufficient_user_quota",
+		Message: "Not enough quota to pre-consume for this request: ¥0.012400 remaining, ¥0.107184 required",
+	}, http.StatusForbidden)
+	assert.False(t, IsRoutingExhaustedError(realQuotaErr))
+	assert.True(t, IsUpstreamQuotaError(realQuotaErr))
+}

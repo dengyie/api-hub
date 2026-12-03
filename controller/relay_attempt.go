@@ -232,6 +232,9 @@ func executeRelayAttempt(
 		} else {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			loadbalancer.GlobalTracker().ClearEmptyStream(channel.Id, relayInfo.OriginModelName)
+			if proxyHost := common.ProxyEndpointKey(channel.GetSetting().Proxy); proxyHost != "" {
+				loadbalancer.GlobalTracker().ClearProxyUnreachable(proxyHost)
+			}
 			lbAttempt.End(false, false)
 			relayInfo.LastError = nil
 			return relayAttemptOutcome{Success: true, WillRetry: false, Err: nil}
@@ -326,10 +329,11 @@ func executeRelayAttempt(
 	}
 
 	if proxyHost, ok := loadbalancer.IsProxyDialError(newAPIError); ok {
+		loadbalancer.GlobalTracker().MarkProxyUnreachable(proxyHost)
 		if retryParam != nil {
 			retryParam.RecordFailedProxyHost(proxyHost)
 		}
-		logger.LogWarn(c, fmt.Sprintf("渠道 #%d 前置代理 %s 拨号不可达，豁免渠道熔断并在本请求后续重试中优先绕开同代理渠道", channel.Id, proxyHost))
+		logger.LogWarn(c, fmt.Sprintf("渠道 #%d 前置代理 %s 拨号不可达，豁免渠道熔断并在短期冷却窗口内优先绕开同代理渠道", channel.Id, proxyHost))
 	}
 
 	applyUpstreamFailureEffectsWithRetry(c, channel, relayInfo, lbAttempt, newAPIError, decision.Action == "retry")

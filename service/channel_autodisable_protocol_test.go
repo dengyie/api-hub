@@ -319,3 +319,26 @@ func TestCurfewNeverAutoDisables(t *testing.T) {
 	)
 	assertNeverDisables(t, chLegacy, "gpt-6.1-sol", errLegacy, "传统宵禁 403 不得被永久自动禁用")
 }
+
+// TestRoutingExhausted403NeverAutoDisables 覆盖 #279 线上 02:01:20 误禁用：
+// HTTP 403 + code=insufficient_user_quota + "no channel is currently available"
+// 属于上游路由池暂时无渠道，绝不能累计 3/3 佐证将整条渠道永久自动禁用。
+func TestRoutingExhausted403NeverAutoDisables(t *testing.T) {
+	newCorroborationFixture(t, 3)
+
+	origCodes := operation_setting.AutomaticDisableStatusCodesToString()
+	require.NoError(t, operation_setting.AutomaticDisableStatusCodesFromString("401,403"))
+	t.Cleanup(func() {
+		require.NoError(t, operation_setting.AutomaticDisableStatusCodesFromString(origCodes))
+	})
+	require.True(t, operation_setting.ShouldDisableByStatusCode(http.StatusForbidden))
+
+	const ch279 = 9320
+	defer loadbalancer.ResetCorroborationForChannel(ch279)
+
+	err279 := types.WithOpenAIError(types.OpenAIError{
+		Code:    "insufficient_user_quota",
+		Message: "no channel is currently available",
+	}, http.StatusForbidden)
+	assertNeverDisables(t, ch279, "glm-5.3-flash", err279, "#279 上游路由池无可用渠道不得触发永久自动禁用")
+}
