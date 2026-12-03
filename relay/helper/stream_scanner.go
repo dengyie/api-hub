@@ -468,10 +468,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		}
 
 		// 在首个可见内容提交前，上游发来半截/语法非法的 JSON 对象帧（例如 `{"type":...` 截断）：
-		// 既不能放行扣留的 lifecycle 前缀（会提交 HTTP 200），也不应计入 ReceivedVisibleContentBytes，
-		// 应立即丢弃前缀并以扫描错误退出，让外层无缝换渠道重试，避免干等超时。
+		// 1. 若网关已因 TTFT 超时或客户端取消主动关闭 resp.Body，半截帧是自主收尾副作用，静默退出不记错误；
+		// 2. 否则立即丢弃扣留前缀并以扫描错误退出，错误文案仅记录帧字节数与闭合标记，严禁拼入原始上游正文
+		//    （防止 response.created 回显的用户 instructions/tool schema 泄露进日志表或客户端错误体）。
 		if holdStructuralPrefix && info.ReceivedVisibleContentBytes == 0 && isMalformedJSONObjectFrame(data) {
-			malformedErr := fmt.Errorf("malformed JSON stream frame: %s", common.LocalLogPreview(data))
+			if teardownOwnedByUs(c, info) || lbTTFTSlow.Load() {
+				return false
+			}
+			closed := strings.HasSuffix(strings.TrimSpace(data), "}")
+			malformedErr := fmt.Errorf("malformed JSON stream frame (bytes=%d, closed=%t)", len(data), closed)
 			logger.LogWarn(c, malformedErr.Error())
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, malformedErr)
 			info.StreamStatus.RecordError(malformedErr.Error())

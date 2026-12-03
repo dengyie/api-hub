@@ -2041,7 +2041,7 @@ func TestStreamScannerHandler_MalformedJSONPrefixDiscardsHeldFramesAndAllowsRetr
 	t.Parallel()
 
 	createdFrame := `{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`
-	malformedFrame := `{"type":"response.output_text.delta","del`
+	malformedFrame := `{"type":"response.created","response":{"instructions":"SECRET_PROMPT_DO_NOT_LEAK","id":"resp_1`
 	body := "data: " + createdFrame + "\n\n" + "data: " + malformedFrame + "\n\n"
 
 	c, resp, info := setupStreamTest(t, strings.NewReader(body))
@@ -2055,9 +2055,30 @@ func TestStreamScannerHandler_MalformedJSONPrefixDiscardsHeldFramesAndAllowsRetr
 
 	var brokenErr *loadbalancer.StreamBrokenError
 	require.ErrorAs(t, err, &brokenErr)
+	assert.NotContains(t, err.Error(), "SECRET_PROMPT_DO_NOT_LEAK", "错误链绝不能泄露上游帧正文")
+	assert.Contains(t, err.Error(), "malformed JSON stream frame (bytes=")
+	assert.Contains(t, err.Error(), "closed=false")
+	assert.NotContains(t, info.StreamStatus.Summary(), "SECRET_PROMPT_DO_NOT_LEAK")
 	assert.Zero(t, info.ReceivedVisibleContentBytes, "截断 JSON 不得计入可见内容字节")
 	assert.False(t, c.Writer.Written(), "不得放行扣留的 lifecycle 前缀污染写入态")
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Empty(t, got, "未交付可见内容前遇到截断 JSON 应整体丢弃前缀供外层透明重试")
+}
+
+func TestStreamScannerHandler_MalformedFrameDuringClientCancelSkipsMalformedError(t *testing.T) {
+	t.Parallel()
+
+	malformedFrame := `{"type":"response.created","response":{"instructions":"SECRET_PROMPT_DO_NOT_LEAK"`
+	body := "data: " + malformedFrame + "\n\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.Request = c.Request.WithContext(ctx)
+
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {})
+	require.NoError(t, err)
+	assert.True(t, info.StreamStatus.IsClientAbort(), "客户端主动断开时应归因为 client_gone")
+	assert.False(t, info.StreamStatus.HasErrors(), "自主收尾导致的半截帧不得污染 soft_errors")
 }
