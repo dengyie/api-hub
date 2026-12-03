@@ -69,6 +69,7 @@ const (
 	ChannelTypeJev            = 65
 	ChannelTypeFal            = 66
 	ChannelTypeHalo           = 67
+	ChannelTypeFishAudio      = 68
 	ChannelTypeDummy          // this one is only for count, do not add any channel after this
 
 )
@@ -144,6 +145,7 @@ var ChannelBaseURLs = []string{
 	"",                                          //65
 	"https://queue.fal.run",                     //66
 	"https://halo.video",                        //67
+	"https://api.fish.audio",                    //68
 }
 
 func GetChannelBaseURL(channelType int) string {
@@ -261,6 +263,7 @@ var ChannelTypeNames = map[int]string{
 	ChannelTypeJev:            "Jev",
 	ChannelTypeFal:            "Fal",
 	ChannelTypeHalo:           "Halo",
+	ChannelTypeFishAudio:      "Fish Audio",
 }
 
 func GetChannelTypeName(channelType int) string {

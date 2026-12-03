@@ -89,6 +89,8 @@ func ChannelType2APIType(channelType int) (int, bool) {
 		apiType = constant.APITypeFal
 	case constant.ChannelTypeHalo:
 		apiType = constant.APITypeHalo
+	case constant.ChannelTypeFishAudio:
+		apiType = constant.APITypeFishAudio
 	}
 	if apiType == -1 {
 		// Task plugin channels are served by the task relay and must never

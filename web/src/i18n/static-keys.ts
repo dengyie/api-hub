@@ -52,6 +52,8 @@ export const STATIC_I18N_KEYS = [
   'Connect to 360 model services',
   'Access models from multiple providers through OpenRouter',
   'Connect to FastGPT applications',
+  'Fish Audio',
+  'Connect to Fish Audio native text-to-speech services',
   'Connect to Tencent Hunyuan model services',
   'Connect to models through the Google Gemini API',
   'Connect to Moonshot AI model services',

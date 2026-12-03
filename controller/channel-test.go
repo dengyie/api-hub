@@ -186,6 +186,9 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		constant.ChannelTypeVidu,
 		constant.ChannelTypeTaskPlugin,
 		constant.ChannelTypeHalo,
+		// TTS-only upstream: a chat probe would always fail and could
+		// auto-disable a perfectly healthy channel.
+		constant.ChannelTypeFishAudio,
 	}
 	if lo.Contains(unsupportedTestChannelTypes, channel.Type) ||
 		(channel.Type == constant.ChannelTypeFal && !fal.IsOpenRouterEndpoint(channel.GetBaseURL())) {

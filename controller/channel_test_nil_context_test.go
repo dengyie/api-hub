@@ -35,6 +35,7 @@ func TestHealthCheckSurvivesNilContextForUnsupportedType(t *testing.T) {
 		constant.ChannelTypeMidjourney,
 		constant.ChannelTypeSunoAPI,
 		constant.ChannelTypeTaskPlugin,
+		constant.ChannelTypeFishAudio,
 	} {
 		t.Run(constant.GetChannelTypeName(channelType), func(t *testing.T) {
 			channel := &model.Channel{

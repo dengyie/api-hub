@@ -37,6 +37,8 @@ export const CHANNEL_TYPE_FAL = 66
 
 export const CHANNEL_TYPE_HALO = 67
 
+export const CHANNEL_TYPE_FISH_AUDIO = 68
+
 export const CHANNEL_TYPES = {
   0: 'Unknown',
   1: 'OpenAI',
@@ -102,6 +104,7 @@ export const CHANNEL_TYPES = {
   65: 'Jev',
   66: 'Fal',
   67: 'Halo',
+  68: 'Fish Audio',
 } as const
 
 export type ChannelProviderPresentation = {
@@ -199,6 +202,9 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
   67: {
     descriptionKey: 'Connect to halo.video native conversation-based video generation',
   },
+  68: {
+    descriptionKey: 'Connect to Fish Audio native text-to-speech services',
+  },
 } satisfies Record<
   Exclude<keyof typeof CHANNEL_TYPES, 0 | typeof CHANNEL_TYPE_TASK_PLUGIN>,
   ChannelProviderPresentation
@@ -207,7 +213,7 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
 const CHANNEL_TYPE_DISPLAY_ORDER: number[] = [
   1, 14, 24, 33, 43, 3, 41, 17, 45, 25, 26, 23, 48, 60, 58, 59, 61, 42, 34, 20,
   4, 62, 40, 27, 15, 46, 18, 31, 35, 49, 19, 47, 37, 38, 39, 11, 8, 57, 22, 21,
-  44, 2, 5, 36, 50, 51, 52, 53, 54, 55, 56, 64, 65, 66, 67,
+  44, 2, 5, 36, 50, 51, 52, 53, 54, 55, 56, 64, 65, 66, 67, 68,
 ]
 
 export const CHANNEL_TYPE_OPTIONS: { value: number; label: string }[] = (() => {

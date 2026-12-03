@@ -22,6 +22,7 @@ import (
 	"github.com/dengyie/apihub/relay/channel/deepseek"
 	"github.com/dengyie/apihub/relay/channel/dify"
 	"github.com/dengyie/apihub/relay/channel/fal"
+	"github.com/dengyie/apihub/relay/channel/fishaudio"
 	"github.com/dengyie/apihub/relay/channel/gemini"
 	"github.com/dengyie/apihub/relay/channel/halo"
 	"github.com/dengyie/apihub/relay/channel/jev"
@@ -133,6 +134,8 @@ func GetAdaptor(apiType int) channel.Adaptor {
 		return &sub2api.Adaptor{}
 	case constant.APITypeNewAPI:
 		return &newapi.Adaptor{}
+	case constant.APITypeFishAudio:
+		return &fishaudio.Adaptor{}
 	}
 	return nil
 }
