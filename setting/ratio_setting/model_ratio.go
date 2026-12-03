@@ -120,8 +120,10 @@ var defaultModelRatio = map[string]float64{
 	"tts-1-hd":                                15,  // 1k characters -> $0.03
 	"tts-1-hd-1106":                           15,  // 1k characters -> $0.03
 	// Fish Audio free developer tier: upstream charges zero credit for these
-	// models, so the gateway defaults to zero as well. Override in the admin
-	// panel to monetize.
+	// models, so the gateway defaults to zero as well. "s3-pro" is the public
+	// alias the fishaudio adaptor exposes; "*-free" are upstream names kept for
+	// completeness. Override in the admin panel to monetize.
+	"s3-pro":                                   0,
 	"s3-pro-free":                              0,
 	"s2.1-pro-free":                            0,
 	"davinci":                                  10,

@@ -17,13 +17,16 @@ const DefaultBaseURL = "https://api.fish.audio"
 // DefaultFreeModel is the zero-credit model recommended by the official docs.
 const DefaultFreeModel = "s3-pro-free"
 
-// ModelList only exposes the zero-credit models. Paid models (s1, s2-pro,
-// s2.1-pro, drama-3, s3-pro) intentionally stay out: they consume the one-off
-// trial credit and return 402 once it is gone.
-var ModelList = []string{
-	"s3-pro-free",
-	"s2.1-pro-free",
-}
+// PublicModel is the only model name exposed to API clients. It is a stable
+// alias of the zero-credit upstream model so callers never see the internal
+// "*-free" naming, and so the channel can follow a newer free model later
+// without breaking clients.
+const PublicModel = "s3-pro"
+
+// ModelList only exposes the public alias. Paid models (s1, s2-pro, s2.1-pro,
+// drama-3, s3-pro) intentionally stay out: they consume the one-off trial
+// credit and return 402 once it is gone.
+var ModelList = []string{PublicModel}
 
 var freeModels = map[string]bool{
 	"s3-pro-free":   true,
@@ -34,6 +37,7 @@ var freeModels = map[string]bool{
 //
 // A request for an unknown or empty model must never reach the upstream
 // default, so it degrades to DefaultFreeModel instead of failing or billing.
+// PublicModel resolves to DefaultFreeModel as well.
 func ResolveModel(name string) string {
 	name = strings.TrimSpace(name)
 	if freeModels[name] {

@@ -30,8 +30,8 @@ func TestResolveModelNeverFallsBackToPaid(t *testing.T) {
 		"   ":           DefaultFreeModel,
 		"s3-pro-free":   "s3-pro-free",
 		"s2.1-pro-free": "s2.1-pro-free",
-		// Upstream defaults unknown names to the paid s3-pro; we must not.
-		"s3-pro":                      DefaultFreeModel,
+		// The public alias must land on the free model, not the paid one.
+		PublicModel:                   DefaultFreeModel,
 		"s1":                          DefaultFreeModel,
 		"definitely-not-a-real-model": DefaultFreeModel,
 	}
@@ -39,6 +39,21 @@ func TestResolveModelNeverFallsBackToPaid(t *testing.T) {
 		if got := ResolveModel(input); got != want {
 			t.Fatalf("ResolveModel(%q) = %q, want %q", input, got, want)
 		}
+	}
+}
+
+func TestModelListOnlyExposesPublicAlias(t *testing.T) {
+	if len(ModelList) != 1 || ModelList[0] != PublicModel {
+		t.Fatalf("ModelList = %v, want [%s]", ModelList, PublicModel)
+	}
+	got := (&Adaptor{}).GetModelList()
+	if len(got) != 1 || got[0] != PublicModel {
+		t.Fatalf("GetModelList() = %v, want [%s]", got, PublicModel)
+	}
+	// The public alias is advertised, but the upstream header it resolves to is
+	// the zero-credit variant.
+	if ResolveModel(PublicModel) != DefaultFreeModel {
+		t.Fatalf("ResolveModel(%s) = %q, want %q", PublicModel, ResolveModel(PublicModel), DefaultFreeModel)
 	}
 }
 
