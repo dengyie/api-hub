@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/constant"
@@ -768,6 +769,20 @@ func (channel *Channel) GetPriority() int64 {
 		return 0
 	}
 	return *channel.Priority
+}
+
+// GetEffectivePriority 返回当前时刻下结合智能负载时段规则（priority_schedules）后的生效优先级；
+// GetPriority 保留数据库原始配置值供面板展示与读写。
+func (channel *Channel) GetEffectivePriority() int64 {
+	return channel.GetEffectivePriorityAt(loadbalancer.PriorityNow())
+}
+
+// GetEffectivePriorityAt 返回指定时刻 now 下结合时段规则后的生效优先级。
+func (channel *Channel) GetEffectivePriorityAt(now time.Time) int64 {
+	if channel == nil {
+		return 0
+	}
+	return loadbalancer.EffectiveChannelPriorityAt(channel.Id, channel.GetPriority(), now)
 }
 
 func (channel *Channel) GetWeight() int {

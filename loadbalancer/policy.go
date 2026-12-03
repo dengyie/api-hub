@@ -1,8 +1,14 @@
 package loadbalancer
 
 import (
+	"fmt"
+	"log"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/dengyie/apihub/relaykit/types"
 )
 
 // DefaultRequestTimeoutMs 非流式请求的整请求预算默认值（毫秒）。
@@ -295,6 +301,301 @@ type ChannelPolicy struct {
 	// 代价是 CPA 真的宕机时每个请求都会先撞一次快速失败的本地调用，
 	// 但本机 loopback 失败是毫秒级的，远小于失去兜底的代价。
 	BreakerExempt bool `yaml:"breaker_exempt"`
+
+	// PrioritySchedules 按每日时间段动态覆盖该渠道的路由优先级
+	// （如夜间免费时段或周末全天将渠道提权至 10，其余时段自动回落到数据库优先级）。
+	PrioritySchedules []PrioritySchedule `yaml:"priority_schedules"`
+
+	// CurfewOpenDays 指定本渠道全天开放、不执行平日宵禁的星期集合（如 sat/sun）。
+	// 命中后，若平日宵禁的下次唤醒时刻跨越到开放日 00:00 之后，则提前到开放日 00:00 唤醒。
+	CurfewOpenDays         []string `yaml:"curfew_open_days"`
+	curfewOpenDaysCompiled bool
+	curfewOpenDaysMask     uint8
+}
+
+// PrioritySchedule 定义单渠道按每日时间段（及可选星期范围）生效的动态优先级覆盖窗口。
+// Start 包含、End 不包含（[Start, End)），支持跨午夜区间（如 22:00 ~ 06:00）与 "24:00"。
+// Days 留空表示每天生效；Timezone 留空默认 Asia/Shanghai。
+type PrioritySchedule struct {
+	Start    string   `yaml:"start"`
+	End      string   `yaml:"end"`
+	Priority int64    `yaml:"priority"`
+	Timezone string   `yaml:"timezone"`
+	Days     []string `yaml:"days"`
+
+	compiled bool
+	valid    bool
+	startMin int
+	endMin   int
+	loc      *time.Location
+	daysMask uint8
+}
+
+func parseWeekdayMask(days []string) (uint8, error) {
+	if len(days) == 0 {
+		return 0, nil
+	}
+	var mask uint8
+	for _, raw := range days {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "sun", "sunday":
+			mask |= 1 << uint(time.Sunday)
+		case "mon", "monday":
+			mask |= 1 << uint(time.Monday)
+		case "tue", "tuesday":
+			mask |= 1 << uint(time.Tuesday)
+		case "wed", "wednesday":
+			mask |= 1 << uint(time.Wednesday)
+		case "thu", "thursday":
+			mask |= 1 << uint(time.Thursday)
+		case "fri", "friday":
+			mask |= 1 << uint(time.Friday)
+		case "sat", "saturday":
+			mask |= 1 << uint(time.Saturday)
+		case "weekday", "weekdays":
+			mask |= (1 << uint(time.Monday)) | (1 << uint(time.Tuesday)) | (1 << uint(time.Wednesday)) |
+				(1 << uint(time.Thursday)) | (1 << uint(time.Friday))
+		case "weekend", "weekends":
+			mask |= (1 << uint(time.Saturday)) | (1 << uint(time.Sunday))
+		default:
+			return 0, fmt.Errorf("invalid weekday %q", raw)
+		}
+	}
+	return mask, nil
+}
+
+func weekdayInMask(mask uint8, wd time.Weekday) bool {
+	return mask == 0 || (mask&(1<<uint(wd))) != 0
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseScheduleClock(raw string, allow24 bool) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	parts := strings.Split(trimmed, ":")
+	if len(parts) != 2 || len(parts[0]) == 0 || len(parts[0]) > 2 || len(parts[1]) != 2 {
+		return 0, false
+	}
+	if !isASCIIDigits(parts[0]) || !isASCIIDigits(parts[1]) {
+		return 0, false
+	}
+	hour, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, false
+	}
+	minute, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, false
+	}
+	if allow24 && hour == 24 && minute == 0 {
+		return 24 * 60, true
+	}
+	if hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+		return 0, false
+	}
+	return hour*60 + minute, true
+}
+
+func loadScheduleLocation(tz string) (*time.Location, error) {
+	trimmed := strings.TrimSpace(tz)
+	if trimmed == "" {
+		return shanghaiLocation(), nil
+	}
+	return time.LoadLocation(trimmed)
+}
+
+func (s *PrioritySchedule) compile() error {
+	s.compiled = true
+	s.valid = false
+	startMin, ok := parseScheduleClock(s.Start, false)
+	if !ok {
+		return fmt.Errorf("invalid start clock %q", s.Start)
+	}
+	endMin, ok := parseScheduleClock(s.End, true)
+	if !ok {
+		return fmt.Errorf("invalid end clock %q", s.End)
+	}
+	if startMin == endMin {
+		return fmt.Errorf("empty schedule window %q-%q", s.Start, s.End)
+	}
+	loc, err := loadScheduleLocation(s.Timezone)
+	if err != nil {
+		return fmt.Errorf("invalid timezone %q: %w", s.Timezone, err)
+	}
+	daysMask, err := parseWeekdayMask(s.Days)
+	if err != nil {
+		return err
+	}
+	s.startMin = startMin
+	s.endMin = endMin
+	s.loc = loc
+	s.daysMask = daysMask
+	s.valid = true
+	return nil
+}
+
+func (s PrioritySchedule) activeAt(now time.Time) bool {
+	if !s.compiled {
+		_ = s.compile()
+	}
+	if !s.valid || s.loc == nil {
+		return false
+	}
+	t := now.In(s.loc)
+	nowMin := t.Hour()*60 + t.Minute()
+	if s.startMin < s.endMin {
+		return weekdayInMask(s.daysMask, t.Weekday()) && nowMin >= s.startMin && nowMin < s.endMin
+	}
+	if nowMin >= s.startMin {
+		return weekdayInMask(s.daysMask, t.Weekday())
+	}
+	if nowMin < s.endMin {
+		return weekdayInMask(s.daysMask, t.AddDate(0, 0, -1).Weekday())
+	}
+	return false
+}
+
+func (p *Policy) compileSchedules() {
+	if p == nil || len(p.Channels) == 0 {
+		return
+	}
+	for id, cp := range p.Channels {
+		changed := false
+		if len(cp.PrioritySchedules) > 0 {
+			compiled := make([]PrioritySchedule, len(cp.PrioritySchedules))
+			copy(compiled, cp.PrioritySchedules)
+			for i := range compiled {
+				if err := compiled[i].compile(); err != nil {
+					log.Printf("loadbalancer: channels.%d.priority_schedules[%d] ignored: %v", id, i, err)
+				}
+			}
+			cp.PrioritySchedules = compiled
+			changed = true
+		}
+		if len(cp.CurfewOpenDays) > 0 {
+			mask, err := parseWeekdayMask(cp.CurfewOpenDays)
+			cp.curfewOpenDaysCompiled = true
+			if err != nil {
+				cp.curfewOpenDaysMask = 0
+				log.Printf("loadbalancer: channels.%d.curfew_open_days ignored: %v", id, err)
+			} else {
+				cp.curfewOpenDaysMask = mask
+			}
+			changed = true
+		}
+		if changed {
+			p.Channels[id] = cp
+		}
+	}
+}
+
+// AdjustCurfewEndTime 结合渠道级全天开放日（curfew_open_days）修正平日宵禁唤醒时刻：
+// 例如周五晚触发平日 09:00~18:00 宵禁，若周六属于全天开放日，则最晚于周六 00:00 唤醒而非等到 09:00。
+func (p *Policy) AdjustCurfewEndTime(channelID int, now, wake time.Time) time.Time {
+	if p == nil || !p.Enabled || channelID <= 0 || len(p.Channels) == 0 {
+		return wake
+	}
+	cp, ok := p.Channels[channelID]
+	if !ok || len(cp.CurfewOpenDays) == 0 {
+		return wake
+	}
+	mask := cp.curfewOpenDaysMask
+	if !cp.curfewOpenDaysCompiled {
+		parsed, err := parseWeekdayMask(cp.CurfewOpenDays)
+		if err != nil {
+			return wake
+		}
+		mask = parsed
+	}
+	if mask == 0 {
+		return wake
+	}
+	loc := shanghaiLocation()
+	nowShanghai := now.In(loc)
+	if (mask&(1<<uint(nowShanghai.Weekday()))) != 0 && nowShanghai.Hour() == 0 && nowShanghai.Minute() < 5 {
+		return nowShanghai.Add(2 * time.Minute)
+	}
+	nextDayMidnight := time.Date(nowShanghai.Year(), nowShanghai.Month(), nowShanghai.Day()+1, 0, 0, 0, 0, loc)
+	if (mask&(1<<uint(nextDayMidnight.Weekday()))) != 0 && nextDayMidnight.After(nowShanghai) && nextDayMidnight.Before(wake) {
+		return nextDayMidnight
+	}
+	return wake
+}
+
+// CurfewEndTimeForChannel 先按上游错误报文计算下次开放时刻，再结合渠道全天开放日策略收口。
+func CurfewEndTimeForChannel(channelID int, err *types.NewAPIError, now time.Time) time.Time {
+	wake := CurfewEndTimeForError(err, now)
+	if !Enabled() || channelID <= 0 {
+		return wake
+	}
+	return GetPolicy().AdjustCurfewEndTime(channelID, now, wake)
+}
+
+var (
+	priorityClockMu sync.RWMutex
+	priorityClock   func() time.Time
+)
+
+// PriorityNow 返回动态优先级评估使用的当前时刻（允许测试注入固定时钟）。
+func PriorityNow() time.Time {
+	priorityClockMu.RLock()
+	fn := priorityClock
+	priorityClockMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+// SetPriorityClockForTest 覆盖 PriorityNow 时钟，并返回恢复函数（供单元测试使用）。
+func SetPriorityClockForTest(fn func() time.Time) func() {
+	priorityClockMu.Lock()
+	prev := priorityClock
+	priorityClock = fn
+	priorityClockMu.Unlock()
+	return func() {
+		priorityClockMu.Lock()
+		priorityClock = prev
+		priorityClockMu.Unlock()
+	}
+}
+
+// ResolvePriorityAt 按指定时刻返回渠道生效优先级；策略未启用或无匹配时段时回落 basePriority。
+// 多条时段重叠时按配置顺序首条命中生效。
+func (p *Policy) ResolvePriorityAt(channelID int, basePriority int64, now time.Time) int64 {
+	if p == nil || !p.Enabled || channelID <= 0 || len(p.Channels) == 0 {
+		return basePriority
+	}
+	cp, ok := p.Channels[channelID]
+	if !ok || len(cp.PrioritySchedules) == 0 {
+		return basePriority
+	}
+	for _, sched := range cp.PrioritySchedules {
+		if sched.activeAt(now) {
+			return sched.Priority
+		}
+	}
+	return basePriority
+}
+
+// EffectiveChannelPriorityAt 在指定时刻计算当前全局策略下渠道的有效优先级。
+func EffectiveChannelPriorityAt(channelID int, basePriority int64, now time.Time) int64 {
+	return GetPolicy().ResolvePriorityAt(channelID, basePriority, now)
+}
+
+// EffectiveChannelPriority 在当前时刻计算当前全局策略下渠道的有效优先级。
+func EffectiveChannelPriority(channelID int, basePriority int64) int64 {
+	return EffectiveChannelPriorityAt(channelID, basePriority, PriorityNow())
 }
 
 // ResolveHeaderTimeout 返回生效的 HTTP 响应头等待超时。
@@ -572,6 +873,14 @@ func (p *Policy) Resolve(channelID int) ChannelPolicy {
 	// 静默覆盖成 false，熔断粒度在部分渠道上悄悄退回渠道级。
 	if cp.Breaker.PerModel != nil {
 		resolved.Breaker.PerModel = cp.Breaker.PerModel
+	}
+	if len(cp.PrioritySchedules) > 0 {
+		resolved.PrioritySchedules = append([]PrioritySchedule(nil), cp.PrioritySchedules...)
+	}
+	if len(cp.CurfewOpenDays) > 0 {
+		resolved.CurfewOpenDays = append([]string(nil), cp.CurfewOpenDays...)
+		resolved.curfewOpenDaysCompiled = cp.curfewOpenDaysCompiled
+		resolved.curfewOpenDaysMask = cp.curfewOpenDaysMask
 	}
 	return resolved
 }

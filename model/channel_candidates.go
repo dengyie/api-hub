@@ -55,7 +55,20 @@ func (c *ChannelCandidates) Pick(retry int, excludedIDs map[int]struct{}, sticky
 	// 本来就互斥，必须以调用方传入的原始 attempt 序号为准。
 	firstAttempt := retry == 0
 
-	tiers := priorityTiers(pool)
+	// 同一次选路快照复用同一时刻，避免跨 00:00 / 06:00 边界瞬间读取出不一致的梯队。
+	now := loadbalancer.PriorityNow()
+	prios := make([]int64, len(pool))
+	tiers := make([]int64, 0, len(pool))
+	for i, channel := range pool {
+		p := channel.GetEffectivePriorityAt(now)
+		prios[i] = p
+		if !slices.Contains(tiers, p) {
+			tiers = append(tiers, p)
+		}
+	}
+	slices.Sort(tiers)
+	slices.Reverse(tiers)
+
 	tierIndex := 0
 	if !firstAttempt && len(tiers) > 1 {
 		// 概率梯队降级：重试时若当前最高可用优先级梯队仍有未尝试的渠道，
@@ -66,9 +79,13 @@ func (c *ChannelCandidates) Pick(retry int, excludedIDs map[int]struct{}, sticky
 			tierIndex++
 		}
 	}
-	tier := lo.Filter(pool, func(channel *Channel, _ int) bool {
-		return channel.GetPriority() == tiers[tierIndex]
-	})
+	targetTier := tiers[tierIndex]
+	tier := make([]*Channel, 0, len(pool))
+	for i, channel := range pool {
+		if prios[i] == targetTier {
+			tier = append(tier, channel)
+		}
+	}
 	if len(tier) == 0 {
 		return nil
 	}
@@ -111,19 +128,6 @@ func (c *ChannelCandidates) Pick(retry int, excludedIDs map[int]struct{}, sticky
 	return tier[len(tier)-1]
 }
 
-// priorityTiers returns the distinct priorities of pool, highest first.
-func priorityTiers(pool []*Channel) []int64 {
-	tiers := make([]int64, 0, len(pool))
-	for _, channel := range pool {
-		if !slices.Contains(tiers, channel.GetPriority()) {
-			tiers = append(tiers, channel.GetPriority())
-		}
-	}
-	slices.Sort(tiers)
-	slices.Reverse(tiers)
-	return tiers
-}
-
 // TopAvailablePriority returns the highest priority among enabled, non-excluded channels
 // that are currently available in the loadbalancer tracker (neither breaker-tripped nor overloaded).
 // It prioritizes healthy (non-degraded) channels when determining the available top priority tier.
@@ -136,6 +140,7 @@ func (c *ChannelCandidates) TopAvailablePriority(excludedIDs map[int]struct{}, m
 	hasAvail := false
 	hasHealthy := false
 	tracker := loadbalancer.GlobalTracker()
+	now := loadbalancer.PriorityNow()
 	for _, channel := range c.channels {
 		if channel.Status != common.ChannelStatusEnabled {
 			continue
@@ -146,7 +151,7 @@ func (c *ChannelCandidates) TopAvailablePriority(excludedIDs map[int]struct{}, m
 			}
 		}
 		if ok, _ := tracker.PeekAvailable(channel.Id, modelName); ok {
-			p := channel.GetPriority()
+			p := channel.GetEffectivePriorityAt(now)
 			if !hasAvail || p > maxPriority {
 				maxPriority = p
 				hasAvail = true
@@ -206,12 +211,14 @@ func cachedChannelCandidates(group string, modelName string, filters []dto.Chann
 			}
 		}
 		if len(ids) > 1 {
+			now := loadbalancer.PriorityNow()
 			sort.Slice(ids, func(i, j int) bool {
 				chI, okI := channelsIDM[ids[i]]
 				chJ, okJ := channelsIDM[ids[j]]
 				if okI && okJ {
-					if chI.GetPriority() != chJ.GetPriority() {
-						return chI.GetPriority() > chJ.GetPriority()
+					prioI, prioJ := chI.GetEffectivePriorityAt(now), chJ.GetEffectivePriorityAt(now)
+					if prioI != prioJ {
+						return prioI > prioJ
 					}
 					return chI.GetWeight() > chJ.GetWeight()
 				}

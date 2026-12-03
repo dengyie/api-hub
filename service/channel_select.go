@@ -675,8 +675,8 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				// 没有沉淀的会话（首轮、或已过期）照旧走高优先级。
 				_, hasUpstreamState := GetReasoningOriginChannel(c)
 				if topPriority, hasTop := candidates.topAvailablePriority(usingGroup); hasTop && !hasUpstreamState {
-					if preferred.GetPriority() < topPriority {
-						logger.LogDebug(retry.Ctx, fmt.Sprintf("channel affinity: preferred #%d (priority=%d) is lower than available top priority %d, routing to top tier", preferred.Id, preferred.GetPriority(), topPriority))
+					if preferredPriority := preferred.GetEffectivePriority(); preferredPriority < topPriority {
+						logger.LogDebug(retry.Ctx, fmt.Sprintf("channel affinity: preferred #%d (priority=%d) is lower than available top priority %d, routing to top tier", preferred.Id, preferredPriority, topPriority))
 						affinitySatisfied = false
 					}
 				}

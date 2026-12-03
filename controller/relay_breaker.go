@@ -236,6 +236,7 @@ func applyUpstreamFailureEffectsWithRetry(c *gin.Context, channel *model.Channel
 				"一并避让")
 		}
 	case service.BreakerCurfew:
+		curfewUntil = loadbalancer.CurfewEndTimeForChannel(channel.Id, newAPIError, time.Now())
 		tripped := tripModelScope(newAPIError, curfewUntil)
 		logBreakerAlert(c, channel.Id,
 			fmt.Sprintf("渠道 #%d [%s] 宵禁中", channel.Id, scopeLabel(tripped)),

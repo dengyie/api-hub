@@ -12,6 +12,7 @@ import (
 
 	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/constant"
+	"github.com/dengyie/apihub/loadbalancer"
 	"github.com/dengyie/apihub/model"
 	"github.com/dengyie/apihub/pkg/cachex"
 	relaycommon "github.com/dengyie/apihub/relay/common"
@@ -909,7 +910,8 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 			existingChannel, _ := model.CacheGetChannel(existingChannelID)
 			newChannel, _ := model.CacheGetChannel(channelID)
 			if existingChannel != nil && newChannel != nil && existingChannel.Status == common.ChannelStatusEnabled {
-				if newChannel.GetPriority() < existingChannel.GetPriority() {
+				now := loadbalancer.PriorityNow()
+				if newChannel.GetEffectivePriorityAt(now) < existingChannel.GetEffectivePriorityAt(now) {
 					// 保留高优先级渠道亲和度，禁止降级覆盖
 					return
 				}

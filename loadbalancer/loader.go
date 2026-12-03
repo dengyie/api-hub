@@ -92,6 +92,7 @@ func SetPolicy(p *Policy) {
 	if p == nil {
 		p = DefaultPolicy()
 	}
+	p.compileSchedules()
 	currentPolicy.Store(p)
 }
 
@@ -148,6 +149,7 @@ func reload() error {
 			log.Printf("loadbalancer: channels.%d.breaker model_exhaustion_*/auto_disable_corroboration_* ignored, set them under default.breaker", id)
 		}
 	}
+	p.compileSchedules()
 	currentPolicy.Store(&p)
 	if policyLoadFailed.Swap(false) {
 		// 这一行是运维能拿到的唯一信号：自动禁用从「永久静默失效」回到了
