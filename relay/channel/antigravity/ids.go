@@ -6,10 +6,8 @@ import (
 	"time"
 )
 
-// consumer 固定项目（抓包：consumer OAuth 账号恒为 aicode-consumers）。
-const consumerProject = "aicode-consumers"
-
 // newID：UUIDv4 形状的随机串（信封 requestId / cascade_id 用，大小写与真机一致全小写）。
+// consumerProject 常量在 constants.go（与伪装身份常量同源）。
 func newID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])

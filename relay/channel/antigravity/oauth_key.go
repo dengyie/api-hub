@@ -13,6 +13,10 @@ import (
 //
 // access_token 由凭据刷新链（service.RefreshAntigravityChannelCredential）
 // 定期用 refresh_token 换新后回写渠道 key；adaptor 只读 access_token。
+//
+// ⚠️ 字段集必须与 service 侧 AntigravityOAuthKey 保持一致（含
+// oauth_client_id / oauth_client_secret 覆盖字段）：回写渠道 key 只允许走
+// service 侧 struct；本 struct 若重新序列化会丢字段，不得用于回写。
 type OAuthKey struct {
 	AccessToken  string `json:"access_token,omitempty"`
 	RefreshToken string `json:"refresh_token,omitempty"`
@@ -23,6 +27,11 @@ type OAuthKey struct {
 	LastRefresh string `json:"last_refresh,omitempty"`
 	Expired     string `json:"expired,omitempty"`
 	ProjectID   string `json:"project_id,omitempty"` // consumer 固定 aicode-consumers，预留
+
+	// Google OAuth client 覆盖（刷新链用；adaptor 不读）。与 service 侧
+	// AntigravityOAuthKey 字段对齐，防「解析→重序列化」路径静默丢 secret。
+	OAuthClientID     string `json:"oauth_client_id,omitempty"`
+	OAuthClientSecret string `json:"oauth_client_secret,omitempty"`
 }
 
 func ParseOAuthKey(raw string) (*OAuthKey, error) {

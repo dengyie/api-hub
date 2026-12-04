@@ -204,6 +204,11 @@ func main() {
 	// Codex credential auto-refresh check every 10 minutes, refresh when expires within 1 day
 	service.StartCodexCredentialAutoRefreshTask()
 
+	// Antigravity (agy) credential auto-refresh: Google consumer access_token
+	// expires in ~1h, refresh 45min ahead to keep the channel off the 401
+	// auto-disable corroboration path.
+	service.StartAntigravityCredentialAutoRefreshTask()
+
 	// Sync Codex / Claude Code disguise fingerprint UA versions against the
 	// official release feeds (hourly; read-only GETs + process-local state,
 	// runs on every node)

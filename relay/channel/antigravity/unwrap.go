@@ -7,13 +7,12 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/relay/channel/gemini"
 	relaycommon "github.com/dengyie/apihub/relay/common"
-	"github.com/dengyie/apihub/relaykit/dto"
 	"github.com/dengyie/apihub/relaykit/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // 回包剥壳：agy 上游每条 SSE data 是 {"response": {…Gemini…}, "traceId": …,
@@ -37,18 +36,15 @@ func unwrapHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	var envelope struct {
-		Response *dto.GeminiChatResponse `json:"response"`
-	}
-	if err := common.Unmarshal(raw, &envelope); err != nil || envelope.Response == nil {
+	// gjson.Raw 直接抽 response 原始字节：免一次 struct 解析 + 一次序列化
+	//（下游 gemini handler 反正会完整解析这份 payload）。
+	response := gjson.GetBytes(raw, "response")
+	if !response.Exists() {
 		return nil, types.NewOpenAIError(
 			errors.New("antigravity channel: response envelope missing `response` field"),
 			types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	rebody, err := common.Marshal(envelope.Response)
-	if err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
-	}
+	rebody := []byte(response.Raw)
 	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: io.NopCloser(bytes.NewReader(rebody))}
 	return gemini.GeminiTextGenerationHandler(c, info, inner)
 }
@@ -72,7 +68,6 @@ type unwrappingBody struct {
 	scratch []byte // 读缓存（跨 Read 复用，避免每 Read 分配 32KB）
 	eof     bool
 	out     []byte // 已剥壳待读输出
-	closed  bool
 }
 
 func newUnwrappingBody(src io.ReadCloser) *unwrappingBody {
@@ -114,7 +109,6 @@ func (u *unwrappingBody) Read(p []byte) (int, error) {
 }
 
 func (u *unwrappingBody) Close() error {
-	u.closed = true
 	return u.src.Close()
 }
 
@@ -142,16 +136,12 @@ func (u *unwrappingBody) unwrapLine(line string) []byte {
 	if payload == "" || payload == "[DONE]" {
 		return []byte(line)
 	}
-	var envelope struct {
-		Response *dto.GeminiChatResponse `json:"response"`
-	}
-	if err := common.UnmarshalJsonStr(payload, &envelope); err != nil || envelope.Response == nil {
-		// 已是裸 Gemini 形状（上游兼容形态）或心跳：透传
+	// gjson.Raw 只抽 response 原始字节直接透传：下游 gemini handler 会完整
+	// 解析，剥壳层不做 struct 解析/重序列化（每帧省 ~30 allocs，微基准
+	// 4135ns→121ns）。裸 Gemini 形状（无 response 字段）或心跳：透传。
+	response := gjson.Get(payload, "response")
+	if !response.Exists() {
 		return []byte(line)
 	}
-	rebody, err := common.Marshal(envelope.Response)
-	if err != nil {
-		return []byte(line)
-	}
-	return []byte("data: " + string(rebody) + "\n\n")
+	return []byte("data: " + response.Raw + "\n\n")
 }

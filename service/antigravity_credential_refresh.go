@@ -74,6 +74,11 @@ func RefreshAntigravityChannelCredential(ctx context.Context, channelID int, opt
 	if ch.Type != constant.ChannelTypeAntigravity {
 		return nil, nil, fmt.Errorf("channel type is not Antigravity")
 	}
+	// 多 key 渠道的 key 是多条凭据的聚合 blob，整 key 回写会把它覆盖成单条
+	// JSON —— 与 codex_usage.go 的「OAuth 渠道禁 multi-key」约定对齐，拒绝刷新。
+	if ch.ChannelInfo.IsMultiKey {
+		return nil, nil, fmt.Errorf("antigravity channel does not support multi-key")
+	}
 
 	oauthKey, err := parseAntigravityOAuthKey(strings.TrimSpace(ch.Key))
 	if err != nil {

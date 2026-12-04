@@ -21,22 +21,13 @@ import (
 
 	"github.com/dengyie/apihub/relay/channel"
 	relaycommon "github.com/dengyie/apihub/relay/common"
-	"github.com/dengyie/apihub/relay/constant"
 	"github.com/dengyie/apihub/relaykit/dto"
 	"github.com/dengyie/apihub/relaykit/types"
 
 	"github.com/gin-gonic/gin"
 )
 
-// agy 1.5.18 consumer 客户端的 changelist 号（真机抓包 UA cl=1030252320；
-// 仅用于 UA 伪装保真，升级 agy 后同步改这里）。
-const clientChangelist = "1030252320"
-
-// StreamAction 与非流式 action：上游是 :action 风格 + v1internal 路由前缀。
-const (
-	streamAction    = "v1internal:streamGenerateContent?alt=sse"
-	nonStreamAction = "v1internal:generateContent"
-)
+// StreamAction 与非流式 action 常量在 constants.go（伪装身份常量归拢处）。
 
 type Adaptor struct {
 }
@@ -95,8 +86,7 @@ func buildEnvelope(req *dto.GeminiChatRequest, info *relaycommon.RelayInfo) *agy
 	}
 }
 
-// 伪装用客户端版本：与 UA 里的版本号保持同源。升级 agy 抓包后同步改这里。
-const cliVersion = "1.5.18"
+// 伪装用客户端版本 cliVersion 在 constants.go（与 clientChangelist 同源）。
 
 // clientOS：agy UA 里的 os_type 取 darwin/linux/win32 风格，与 runtime.GOOS 对齐。
 func clientOS() string {
@@ -189,12 +179,6 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 // 用量统计、断流熔断与 gemini 渠道完全同构。
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
 	// gemini 包避免反向依赖本包；剥壳 helper 放本包（unwrap.go），handler 转 gemini 包同名函数。
-	if info.RelayMode == constant.RelayModeGemini {
-		if info.IsStream {
-			return unwrapStreamHandler(c, info, resp)
-		}
-		return unwrapHandler(c, info, resp)
-	}
 	if info.IsStream {
 		return unwrapStreamHandler(c, info, resp)
 	}

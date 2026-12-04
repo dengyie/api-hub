@@ -172,6 +172,28 @@ func TestUnwrappingBodyChunked(t *testing.T) {
 	assert.NotContains(t, out, `"traceId"`)
 }
 
+// EOF 残行路径：agy 末尾 data 行可能不带换行（unwrappingBody.Read 在
+// 非 EOF 错误/EOF 前必须把残余半行剥壳下发，而不是静默丢弃）。
+func TestUnwrappingBodyEOFPartialLine(t *testing.T) {
+	envelope := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"tail"}]}}]}}`
+	// 末尾 data 行无 \n\n，直接以 EOF 结束
+	u := newUnwrappingBody(newFakeBody("data: "+envelope))
+
+	var got strings.Builder
+	buf := make([]byte, 512)
+	for {
+		n, err := u.Read(buf)
+		got.Write(buf[:n])
+		if err != nil {
+			break
+		}
+	}
+	out := got.String()
+	assert.Contains(t, out, `"candidates"`)
+	assert.NotContains(t, out, `"traceId"`)
+	assert.Contains(t, out, "\n\n", "剥壳帧必须自带 SSE 帧边界")
+}
+
 // 单行超限防线：无换行的超长畸形流必须报错终止，而不是让 buf 无界增长 OOM。
 // 17 个 1MB 分片 = 17MB 连续无换行数据，累计超过 16MB 上限后 Read 必须报错。
 func TestUnwrappingBodyOversizedLine(t *testing.T) {
