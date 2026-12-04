@@ -589,6 +589,13 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	if err := validateModelMappingJSON(channel.ModelMapping); err != nil {
 		return err
 	}
+	excludeID := 0
+	if !isAdd {
+		excludeID = channel.Id
+	}
+	if err := validateChannelModels(channel.Models, channel.ModelMapping, excludeID); err != nil {
+		return err
+	}
 
 	// 校验 channel settings
 	if err := channel.ValidateSettings(); err != nil {
@@ -1177,6 +1184,15 @@ func EditTagChannels(c *gin.Context) {
 	}
 	if channelTag.ModelMapping != nil {
 		if err := validateModelMappingJSON(channelTag.ModelMapping); err != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": err.Error(),
+			})
+			return
+		}
+	}
+	if channelTag.Models != nil && strings.TrimSpace(*channelTag.Models) != "" {
+		if err := validateChannelModels(*channelTag.Models, channelTag.ModelMapping, 0); err != nil {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
 				"message": err.Error(),
