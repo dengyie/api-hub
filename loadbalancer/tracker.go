@@ -46,6 +46,8 @@ type ChannelStats struct {
 	// tripCount 连续熔断次数。用于冷却递增退避：第 n 次熔断的冷却为
 	// 基础冷却 × min(n, escalation_cap)。一次成功请求清零。
 	tripCount atomic.Int32
+	// quotaDegradeCount 豁免渠道触发 BreakerQuota 软降级的连续次数，用于递增窗口，一次成功后清零。
+	quotaDegradeCount atomic.Int32
 	// halfOpenProbes 半开状态已放行的探测数
 	halfOpenProbes atomic.Int32
 	// halfOpenSince 本轮半开的起始时刻（Unix 纳秒），0=未进入过半开。
@@ -647,6 +649,7 @@ func (h *RequestHandle) End(slow, failed bool) {
 		// 任何一次成功都证明渠道已恢复：递增退避计数清零，
 		// 下次熔断重新从 1 倍基础冷却开始。
 		h.stats.tripCount.Store(0)
+		h.stats.quotaDegradeCount.Store(0)
 		// 成功即救活：半开探测成功关闭熔断器；开熔断期间仍在途的请求成功
 		// 同样说明渠道已恢复（旧逻辑只认半开，会让递增退避的渠道在冷却期内
 		// 无人问津，只能靠时间自然过期）。
@@ -715,6 +718,33 @@ func (t *Tracker) DegradeChannelForFault(channelID int, model string) time.Durat
 		cooldown = 300
 	}
 	return t.degrade(channelID, model, time.Duration(cooldown)*time.Second)
+}
+
+// DegradeChannelForQuota 对 breaker_exempt 渠道的确定性额度耗尽（BreakerQuota）执行递增软降级：
+// 首次 cooldown_seconds（默认 300s），过期后若再次耗尽按 2x、3x… 递增至 escalation_cap（默认 1800s），
+// 成功请求清零；窗口内并发重复失败不重复递增。
+func (t *Tracker) DegradeChannelForQuota(channelID int, model string) time.Duration {
+	if !Enabled() || channelID <= 0 {
+		return 0
+	}
+	policy := GetPolicy().Resolve(channelID)
+	cooldown := policy.Breaker.CooldownSeconds
+	if cooldown <= 0 {
+		cooldown = 300
+	}
+	cap := policy.Breaker.EscalationCapOrDefault()
+	s := t.getBreaker(scopeKey(channelID, model))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	baseUntil := time.Now().Add(time.Duration(cooldown) * time.Second).Unix()
+	if s.degradedUntil.Load() >= baseUntil {
+		return 0
+	}
+	n := int64(s.quotaDegradeCount.Add(1))
+	if n > cap {
+		n = cap
+	}
+	return t.degrade(channelID, model, time.Duration(cooldown)*time.Duration(n)*time.Second)
 }
 
 // DegradeChannelForRateLimit 把 (渠道, 模型) 条目按限流短避让窗口软降级。

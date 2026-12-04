@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/dengyie/apihub/loadbalancer"
 	"github.com/dengyie/apihub/relaykit/types"
 	"github.com/dengyie/apihub/setting/operation_setting"
 	"github.com/gin-gonic/gin"
@@ -172,4 +173,31 @@ func TestDecideRelayRetryModelUnavailableAndSessionTurnBeforeAlwaysSkipGates(t *
 	decision = DecideRelayRetry(c, turnLimit, 3)
 	assert.Equal(t, "retry", decision.Action)
 	assert.Equal(t, "session_turn_limit_exceeded", decision.Reason)
+}
+
+func TestStreamBrokenCarryingQuotaOrPlanExclusionPrecedence(t *testing.T) {
+	c := newRetryDecisionContext(t)
+
+	sseQuota := types.NewErrorWithStatusCode(&loadbalancer.StreamBrokenError{
+		ChannelID: 385,
+		Reason:    "upstream_error_frame",
+		Err:       errors.New(`{"error":{"message":"ZCode: Your Start Plan balance is insufficient. Switch to another model or subscribe to a Coding Plan to continue. (429: you can retry your request)","type":"api_error"}}`),
+	}, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	effect, _ := ClassifyBreakerEffect(sseQuota)
+	assert.Equal(t, BreakerQuota, effect)
+	decision := DecideRelayRetry(c, sseQuota, 3)
+	assert.Equal(t, "retry", decision.Action)
+	assert.Equal(t, "upstream_quota_exhausted", decision.Reason)
+
+	ssePlanExcluded := types.NewErrorWithStatusCode(&loadbalancer.StreamBrokenError{
+		ChannelID: 385,
+		Reason:    "upstream_error_frame",
+		Err:       errors.New(`{"error":{"message":"ZCode: ZCode's Start Plan on this account serves glm-5.4; GLM-5.3-Flash is not among them","type":"api_error"}}`),
+	}, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	effect, _ = ClassifyBreakerEffect(ssePlanExcluded)
+	assert.Equal(t, BreakerModelUnavailable, effect)
+	decision = DecideRelayRetry(c, ssePlanExcluded, 3)
+	assert.Equal(t, "retry", decision.Action)
+	assert.Equal(t, "model_unavailable_retry", decision.Reason)
+	assert.False(t, ShouldDisableChannel(385, ssePlanExcluded), "套餐未包含模型属于网关级临时策略，不得触发整渠道不可逆禁用")
 }

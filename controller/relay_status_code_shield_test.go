@@ -758,3 +758,47 @@ func TestChannelScopedRoutingExhausted403RewrittenButLocal503Unchanged(t *testin
 	sanitizedLocal := sanitizeChannelScopedTerminalError(c2, localNoChannel)
 	require.Same(t, localNoChannel, sanitizedLocal)
 }
+
+func TestChannelScopedZCode429AndSSEBalanceDepletionSanitizedTo503(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		name string
+		err  *types.NewAPIError
+	}{
+		{
+			name: "ch389 http 429 rate_limit_error wrapped balance depletion",
+			err: types.WithOpenAIError(types.OpenAIError{
+				Type:    "rate_limit_error",
+				Message: "ZCode: Start Plan 余额不足，可切换到其他模型或订阅 Coding Plan 后继续使用。",
+			}, http.StatusTooManyRequests),
+		},
+		{
+			name: "ch385 sse stream_broken wrapped resource package depletion",
+			err: types.NewErrorWithStatusCode(&loadbalancer.StreamBrokenError{
+				ChannelID: 385,
+				Reason:    "upstream_error_frame",
+				Err:       errors.New(`{"error":{"message":"ZCode: [1113][Insufficient balance or no resource package. Please recharge.] (429: you can retry your request)","type":"api_error"}}`),
+			}, types.ErrorCodeBadResponseBody, http.StatusBadGateway),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			c.Set("use_channel", []string{"248", "385", "389"})
+
+			sanitized := sanitizeChannelScopedTerminalError(c, tc.err)
+			applyRelayTerminalStatusShield(c, sanitized)
+			writeRelayTerminalError(c, nil, types.RelayFormatOpenAI, sanitized)
+
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+			body := w.Body.String()
+			assert.Contains(t, body, "上游渠道账号额度不足")
+			assert.NotContains(t, body, "Start Plan")
+			assert.NotContains(t, body, "Insufficient balance")
+		})
+	}
+}

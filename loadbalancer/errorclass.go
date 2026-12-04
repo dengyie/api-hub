@@ -198,7 +198,12 @@ func hasExplicitPeriodicOrDepletedQuotaMessage(msg string) bool {
 		strings.Contains(msg, "只剩0额度") ||
 		strings.Contains(msg, "今日可用额度不足") ||
 		strings.Contains(msg, "额度已用尽") ||
-		strings.Contains(msg, "已达到周期限制")
+		strings.Contains(msg, "已达到周期限制") ||
+		strings.Contains(msg, "balance is insufficient") ||
+		strings.Contains(msg, "insufficient balance") ||
+		strings.Contains(msg, "余额不足") ||
+		strings.Contains(msg, "无可用资源包") ||
+		strings.Contains(msg, "no resource package")
 }
 
 // hasExplicitRateLimitSignal 识别报文中是否包含明确的瞬时限流信号（如 TPM/RPM、并发限制、频次限制等）。
@@ -1154,6 +1159,7 @@ func IsUpstreamGatewayModelDisabled(err *types.NewAPIError) bool {
 		strings.Contains(msg, "model not available") ||
 		(strings.Contains(msg, "model") && (strings.Contains(msg, "is not available for this group") || strings.Contains(msg, "not available for this group"))) ||
 		(strings.Contains(msg, "model") && strings.Contains(msg, "is not supported when using")) ||
+		((strings.Contains(msg, "plan") || strings.Contains(msg, "account serves")) && strings.Contains(msg, "is not among them")) ||
 		(strings.Contains(msg, "модель") &&
 			(strings.Contains(msg, "недоступна") || strings.Contains(msg, "недоступен")))
 }

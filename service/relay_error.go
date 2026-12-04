@@ -90,20 +90,20 @@ func ClassifyBreakerEffect(err *types.NewAPIError) (BreakerEffectType, time.Time
 	if loadbalancer.IsUpstreamSubscriptionInvalidError(err) {
 		return BreakerPermission, time.Time{}
 	}
-	if loadbalancer.IsStreamBroken(err) {
-		return BreakerStreamBroken, time.Time{}
-	}
 	if loadbalancer.IsUpstreamQuotaError(err) {
 		return BreakerQuota, time.Time{}
+	}
+	if loadbalancer.IsUpstreamModelUnavailableError(err) {
+		return BreakerModelUnavailable, time.Time{}
+	}
+	if loadbalancer.IsStreamBroken(err) {
+		return BreakerStreamBroken, time.Time{}
 	}
 	if loadbalancer.IsUpstreamRoutingError(err) {
 		return BreakerRouting, time.Time{}
 	}
 	if loadbalancer.IsThinkingModeHistoryError(err) {
 		return BreakerThinkingHistory, time.Time{}
-	}
-	if loadbalancer.IsUpstreamModelUnavailableError(err) {
-		return BreakerModelUnavailable, time.Time{}
 	}
 	if loadbalancer.IsUpstreamPermissionError(err) {
 		return BreakerPermission, time.Time{}
@@ -441,13 +441,18 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if loadbalancer.IsEmptyStream(err) {
 		return PolicyDecision{Action: "retry", Reason: "empty_stream", Source: "loadbalancer"}
 	}
+	// 智能负载：上游额度耗尽（即使返回 400/402/403 或包装在前置 SSE StreamBrokenError 中，属于渠道不可用，换渠道重试）
+	if loadbalancer.IsUpstreamQuotaError(err) {
+		return PolicyDecision{Action: "retry", Reason: "upstream_quota_exhausted", Source: "loadbalancer"}
+	}
+	// 模型不在上游套餐/分组中（即使包装在非 2xx 前置 SSE StreamBrokenError 中）归为 model_unavailable_retry，
+	// 但仍保留下方 2xx 的 system_retry_exclusion 闸门。
+	if (err.StatusCode < 200 || err.StatusCode >= 300) && loadbalancer.IsUpstreamModelUnavailableError(err) {
+		return PolicyDecision{Action: "retry", Reason: "model_unavailable_retry", Source: "loadbalancer"}
+	}
 	// 智能负载：流中断（上游传输异常断开，如 RST_STREAM 等）视同渠道失败，换渠道重试
 	if loadbalancer.IsStreamBroken(err) {
 		return PolicyDecision{Action: "retry", Reason: "stream_broken", Source: "loadbalancer"}
-	}
-	// 智能负载：上游额度耗尽（即使返回 400/402/403 等，属于渠道不可用，换渠道重试）
-	if loadbalancer.IsUpstreamQuotaError(err) {
-		return PolicyDecision{Action: "retry", Reason: "upstream_quota_exhausted", Source: "loadbalancer"}
 	}
 	// 智能负载：上游路由/会话头缺失（部分网关剥离 x-opencode-session 返回 400，换渠道重试）
 	if loadbalancer.IsUpstreamRoutingError(err) {

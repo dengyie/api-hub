@@ -512,3 +512,60 @@ func TestRoutingExhaustedNoChannelCurrentlyAvailableAndGetChannelFailed(t *testi
 	assert.False(t, IsRoutingExhaustedError(realQuotaErr))
 	assert.True(t, IsUpstreamQuotaError(realQuotaErr))
 }
+
+// TestZCodeBalanceDepletionAndPlanExclusionProduction 覆盖 #385 / #389 线上实测：
+//   - HTTP 429 + type=rate_limit_error + "ZCode: Your Start Plan balance is insufficient..." / "Start Plan 余额不足..."
+//   - 前置 SSE 错误帧（StreamBrokenError）包装的 [1113][余额不足或无可用资源包] / [1113][Insufficient balance or no resource package]
+//   - 并发混排守卫："余额不足或并发已满" 仍归 RateLimit
+//   - Start Plan 模型不在套餐内（"ZCode's Start Plan on this account serves glm-5.4; GLM-5.3-Flash is not among them"）
+//     归为模型级临时禁用（IsUpstreamGatewayModelDisabled + IsUpstreamModelUnavailableError），不得触发整渠道不可逆禁用。
+func TestZCodeBalanceDepletionAndPlanExclusionProduction(t *testing.T) {
+	ch385Http429 := types.WithOpenAIError(types.OpenAIError{
+		Type:    "rate_limit_error",
+		Message: "ZCode: Your Start Plan balance is insufficient. Switch to another model or subscribe to a Coding Plan to continue.",
+	}, http.StatusTooManyRequests)
+	assert.True(t, IsUpstreamQuotaError(ch385Http429), "#385 429 余额不足必须归 Quota")
+	assert.False(t, IsUpstreamRateLimitError(ch385Http429), "#385 429 余额不足不得被泛化 type=rate_limit_error 降级为 30s 限流")
+
+	ch389Http429 := types.WithOpenAIError(types.OpenAIError{
+		Type:    "rate_limit_error",
+		Message: "ZCode: Start Plan 余额不足，可切换到其他模型或订阅 Coding Plan 后继续使用。",
+	}, http.StatusTooManyRequests)
+	assert.True(t, IsUpstreamQuotaError(ch389Http429), "#389 429 中文余额不足必须归 Quota")
+	assert.False(t, IsUpstreamRateLimitError(ch389Http429))
+
+	sseCN := types.NewErrorWithStatusCode(&StreamBrokenError{
+		ChannelID: 385,
+		Reason:    "upstream_error_frame",
+		Err:       errors.New(`{"error":{"message":"ZCode: [1113][余额不足或无可用资源包,请充值。][20261204231504] (429: you can retry your request)","type":"api_error"}}`),
+	}, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	assert.True(t, IsUpstreamQuotaError(sseCN), "SSE 错误帧携带 [1113][余额不足或无可用资源包] 必须归 Quota")
+	assert.False(t, IsUpstreamRateLimitError(sseCN))
+
+	sseEN := types.NewErrorWithStatusCode(&StreamBrokenError{
+		ChannelID: 389,
+		Reason:    "upstream_error_frame",
+		Err:       errors.New(`{"error":{"message":"ZCode: [1113][Insufficient balance or no resource package. Please recharge.][20261204220323] (429: you can retry your request)","type":"api_error"}}`),
+	}, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	assert.True(t, IsUpstreamQuotaError(sseEN), "SSE 错误帧携带 Insufficient balance or no resource package 必须归 Quota")
+	assert.False(t, IsUpstreamRateLimitError(sseEN))
+
+	mixedConc := types.WithOpenAIError(types.OpenAIError{
+		Type:    "rate_limit_error",
+		Message: "当前余额不足或并发已满（2/2），请稍后重试",
+	}, http.StatusTooManyRequests)
+	assert.False(t, IsUpstreamQuotaError(mixedConc), "含并发已满的混合文案不得误升级为长冷却 Quota")
+	assert.True(t, IsUpstreamRateLimitError(mixedConc))
+
+	planExcludedHTTP := newTextError("ZCode: ZCode's Start Plan on this account serves glm-5.4; GLM-5.3-Flash is not among them and would spend none of its free quota.", http.StatusBadRequest)
+	assert.True(t, IsUpstreamGatewayModelDisabled(planExcludedHTTP))
+	assert.True(t, IsUpstreamModelUnavailableError(planExcludedHTTP))
+
+	planExcludedSSE := types.NewErrorWithStatusCode(&StreamBrokenError{
+		ChannelID: 385,
+		Reason:    "upstream_error_frame",
+		Err:       errors.New(`{"error":{"message":"ZCode: ZCode's Start Plan on this account serves glm-5.4; GLM-5.3-Flash is not among them","type":"api_error"}}`),
+	}, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	assert.True(t, IsUpstreamGatewayModelDisabled(planExcludedSSE))
+	assert.True(t, IsUpstreamModelUnavailableError(planExcludedSSE))
+}

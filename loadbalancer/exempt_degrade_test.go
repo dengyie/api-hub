@@ -86,3 +86,42 @@ func TestDegradeChannelForFaultUsesCooldownWindow(t *testing.T) {
 		"限流按 30s 短避让，但只延长不缩短：已生效的 300s 窗口不得被重写成更短的")
 	assert.True(t, tracker.IsDegraded(channelID, "m"))
 }
+
+// TestDegradeChannelForQuotaEscalatesAndResetsOnSuccess 验证 breaker_exempt 渠道的
+// BreakerQuota 递增软降级：即使此前 End(false, true) 已记过 30s 慢降级仍能升级为 300s；
+// 窗口内并发重复失败不重复递增；窗口过期后按 600s -> ... -> 1800s 封顶递增；成功后清零。
+func TestDegradeChannelForQuotaEscalatesAndResetsOnSuccess(t *testing.T) {
+	const channelID = 7814
+	SetPolicy(exemptDegradeTestPolicy(channelID))
+	t.Cleanup(func() {
+		GlobalTracker().ResetChannelBreakers(channelID)
+		SetPolicy(&Policy{Enabled: false})
+	})
+
+	tracker := GlobalTracker()
+	const modelName = "glm-5.3-flash"
+
+	// 模拟 controller 执行顺序：scanner/attempt End(false, true) 先记 30s 软降级，随后 applyExemptChannelDegrade 升级为 Quota
+	tracker.Begin(channelID, modelName).End(false, true)
+	assert.Equal(t, 300*time.Second, tracker.DegradeChannelForQuota(channelID, modelName))
+	assert.Equal(t, time.Duration(0), tracker.DegradeChannelForQuota(channelID, modelName), "同一窗口内重复失败不得继续递增")
+
+	s := tracker.getBreaker(scopeKey(channelID, modelName))
+	wantWindows := []time.Duration{
+		600 * time.Second,
+		900 * time.Second,
+		1200 * time.Second,
+		1500 * time.Second,
+		1800 * time.Second,
+		1800 * time.Second, // 封顶 escalation_cap=6
+	}
+	for _, want := range wantWindows {
+		s.degradedUntil.Store(time.Now().Add(-time.Second).Unix())
+		assert.Equal(t, want, tracker.DegradeChannelForQuota(channelID, modelName))
+	}
+
+	// 成功一次即清零计数
+	s.degradedUntil.Store(0)
+	tracker.Begin(channelID, modelName).End(false, false)
+	assert.Equal(t, 300*time.Second, tracker.DegradeChannelForQuota(channelID, modelName))
+}

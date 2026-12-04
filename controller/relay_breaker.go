@@ -64,7 +64,9 @@ func applyExemptChannelDegrade(c *gin.Context, channel *model.Channel, modelName
 		switch effect {
 		case service.BreakerRateLimit:
 			window = tracker.DegradeChannelForRateLimit(channel.Id, scope)
-		case service.BreakerQuota, service.BreakerPermission, service.BreakerRelay,
+		case service.BreakerQuota:
+			window = tracker.DegradeChannelForQuota(channel.Id, scope)
+		case service.BreakerPermission, service.BreakerRelay,
 			service.BreakerRouting, service.BreakerModelUnavailable,
 			service.BreakerEOL, service.BreakerStreamBroken, service.BreakerThinkingHistory,
 			service.BreakerCurfew, service.BreakerResponsesAPINotSupported:
