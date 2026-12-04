@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/dengyie/apihub/common"
+	"github.com/dengyie/apihub/constant"
 	"github.com/dengyie/apihub/logger"
 	relayconstant "github.com/dengyie/apihub/relay/constant"
 	"github.com/dengyie/apihub/relaykit/dto"
@@ -17,6 +18,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dto.Request, err error) {
@@ -393,8 +395,25 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 
 func GetAndValidateGeminiRequest(c *gin.Context) (*dto.GeminiChatRequest, error) {
 	request := &dto.GeminiChatRequest{}
-	err := common.UnmarshalBodyReusable(c, request)
+	// agy 信封入站（下游客户端就是 agy CLI）：外层顶层没有 contents，直接解析
+	// 外层必然「contents is required」。命中信封形状时改解析内层 request ——
+	// 验证、敏感词、token 预扣、maxOutputTokens 上限全部对真实上行内容生效，
+	// 否则手工构造的「顶层 innocent contents + 内层真内容」可绕过全部审查。
+	// 转换层凭 context 标记透传原文，不再二次嗅探。
+	raw, err := common.GetBodyStorage(c)
 	if err != nil {
+		return nil, err
+	}
+	body, err := raw.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	if dto.IsAGyEnvelope(body) {
+		if err := common.Unmarshal([]byte(gjson.GetBytes(body, "request").Raw), request); err != nil {
+			return nil, err
+		}
+		common.SetContextKey(c, constant.ContextKeyRequestBodyIsAGyEnvelope, true)
+	} else if err := common.UnmarshalBodyReusable(c, request); err != nil {
 		return nil, err
 	}
 	if len(request.Contents) == 0 && len(request.Requests) == 0 {

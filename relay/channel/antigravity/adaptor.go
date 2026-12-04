@@ -22,13 +22,16 @@ import (
 	"strings"
 
 	"github.com/dengyie/apihub/common"
+	"github.com/dengyie/apihub/constant"
 	"github.com/dengyie/apihub/relay/channel"
 	relaycommon "github.com/dengyie/apihub/relay/common"
 	"github.com/dengyie/apihub/relaykit/dto"
 	"github.com/dengyie/apihub/relaykit/types"
+	"github.com/dengyie/apihub/setting/reasoning"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // StreamAction 与非流式 action 常量在 constants.go（伪装身份常量归拢处）。
@@ -46,13 +49,24 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("antigravity channel: request is nil")
 	}
-	// 信封透传检测读缓存的原始 body（BodyStorage 已被前置解析缓存，这里只取字节）；
-	// 任何读取失败都回退普通包壳路径，不影响原生 Gemini 入站。
-	if c != nil && c.Request != nil && c.Request.Body != nil {
-		if storage, err := common.GetBodyStorage(c); err == nil {
-			if raw, err := storage.Bytes(); err == nil && isAGyEnvelope(raw) {
-				return json.RawMessage(raw), nil
+	// 信封透传判定：验证层（GetAndValidateGeminiRequest）命中信封形状时已解析
+	// 内层 request 并打了 context 标记，读标记直达；标记缺失时按原始 body 形状
+	// 兜底嗅探（防其他入口绕过验证层）。任何读取失败都回退普通包壳路径。
+	if c != nil && c.Request != nil {
+		isEnvelope := common.GetContextKeyBool(c, constant.ContextKeyRequestBodyIsAGyEnvelope)
+		if !isEnvelope && c.Request.Body != nil {
+			if storage, err := common.GetBodyStorage(c); err == nil {
+				if raw, err := storage.Bytes(); err == nil && dto.IsAGyEnvelope(raw) {
+					isEnvelope = true
+				}
 			}
+		}
+		if isEnvelope {
+			raw := rawBody(c)
+			if raw == nil {
+				return nil, errors.New("antigravity channel: envelope passthrough requires request body")
+			}
+			return passthroughEnvelope(info, request, raw)
 		}
 	}
 	if len(request.Contents) == 0 {
@@ -61,16 +75,158 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 	return buildEnvelope(request, info), nil
 }
 
-// isAGyEnvelope：识别入站是否已是 agy CLI 信封形状。Gemini 原生
-// generateContent payload 顶层没有 project/request 字段；再验内层
-// request.contents 是数组（真机 agy 请求恒有），误判面趋零。
-func isAGyEnvelope(body []byte) bool {
-	if !gjson.ValidBytes(body) {
+// 信封形状判据 IsAGyEnvelope 在 relaykit/dto（验证层与 adaptor 共用，防漂移）。
+
+// rawBody：透传用的原始 body 字节（BodyStorage 已被验证层解析缓存）。
+func rawBody(c *gin.Context) []byte {
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return nil
+	}
+	raw, err := storage.Bytes()
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+// passthroughEnvelope：入站已是 agy 信封（下游就是 agy CLI），原文直传不重包
+// （双层信封上游会拒）。网关策略只对外科手术式生效三处，其余字节逐字保留：
+//  1. model 校验与规范化：上游端点 URL 不含模型，envelope.model 是上游唯一模型
+//     信号（真机抓包）。不校验则客户端可用 A 模型路由计费、B 模型实际执行——
+//     计费/ACL 绕过，必须拒绝；通过后规范为路由后的 UpstreamModelName，
+//     model_mapping / reasoning 后缀剥离不被透传绕过。
+//  2. 渠道 SystemPrompt 注入：gemini_handler 的注入发生在解析后的 struct 上，
+//     对信封入站天然失效（真提示词在内层 request.systemInstruction）——
+//     这里把同一套注入语义施加到内层（见 injectEnvelopeSystemPrompt）。
+//  3. 模型修饰符同步：ApplyReasoningModelSuffix 对 struct 改的
+//     Temperature/TopP/ThinkingConfig 同步回内层 generationConfig，
+//     思考后缀/修饰符语义与包壳路径一致。
+func passthroughEnvelope(info *relaycommon.RelayInfo, request *dto.GeminiChatRequest, raw []byte) (any, error) {
+	model := gjson.GetBytes(raw, "model").String()
+	if !envelopeModelAllowed(model, info) {
+		return nil, fmt.Errorf("antigravity channel: envelope model %q does not match requested model %q",
+			model, info.OriginModelName)
+	}
+	// model_mapping / reasoning suffix 的最终结果以路由后的 UpstreamModelName 为准。
+	// 只改这个必要字段，避免透传绕过渠道映射或改变计费与实际执行模型。
+	if model != info.UpstreamModelName {
+		updated, err := sjson.SetBytes(raw, "model", info.UpstreamModelName)
+		if err != nil {
+			return nil, fmt.Errorf("antigravity channel: normalize envelope model: %w", err)
+		}
+		raw = updated
+	}
+	raw = syncEnvelopeGenerationConfig(request, raw)
+	return json.RawMessage(injectEnvelopeSystemPrompt(info, raw)), nil
+}
+
+// syncEnvelopeGenerationConfig：把 ApplyReasoningModelSuffix 在 struct 上施加的
+// 模型修饰符同步回内层 generationConfig。struct 值与原文一致时不碰（保持逐字节
+// 透传）；仅修饰符真正改写的字段落 sjson。失败原样返回，不升级为请求失败。
+func syncEnvelopeGenerationConfig(request *dto.GeminiChatRequest, raw []byte) []byte {
+	if request == nil {
+		return raw
+	}
+	gc := request.GenerationConfig
+	if gc.Temperature != nil {
+		if cur := gjson.GetBytes(raw, "request.generationConfig.temperature"); !cur.Exists() || cur.Float() != *gc.Temperature {
+			if updated, err := sjson.SetBytes(raw, "request.generationConfig.temperature", *gc.Temperature); err == nil {
+				raw = updated
+			}
+		}
+	}
+	if gc.TopP != nil {
+		if cur := gjson.GetBytes(raw, "request.generationConfig.topP"); !cur.Exists() || cur.Float() != *gc.TopP {
+			if updated, err := sjson.SetBytes(raw, "request.generationConfig.topP", *gc.TopP); err == nil {
+				raw = updated
+			}
+		}
+	}
+	// hasThinking 分支：修饰符清掉 ThinkingConfig —— 内层还有 thinkingConfig 则删除
+	if gc.ThinkingConfig == nil {
+		if cur := gjson.GetBytes(raw, "request.generationConfig.thinkingConfig"); cur.Exists() {
+			if updated, err := sjson.DeleteBytes(raw, "request.generationConfig.thinkingConfig"); err == nil {
+				raw = updated
+			}
+		}
+	}
+	return raw
+}
+
+// envelopeModelAllowed：信封 model 只能是本次请求的入站名或映射后的上游名
+// （含 reasoning modifier/legacy alias 剥离后的等价名）；其他模型一律拒绝。
+// 通过后 passthroughEnvelope 会将它规范化为 UpstreamModelName。
+func envelopeModelAllowed(model string, info *relaycommon.RelayInfo) bool {
+	if model == "" || info.UpstreamModelName == "" {
 		return false
 	}
-	return gjson.GetBytes(body, "project").Exists() &&
-		gjson.GetBytes(body, "request").IsObject() &&
-		gjson.GetBytes(body, "request.contents").IsArray()
+	for _, name := range []string{info.OriginModelName, info.UpstreamModelName} {
+		if name != "" && (model == name || model == reasoning.BaseModelName(name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// injectEnvelopeSystemPrompt：把渠道 SystemPrompt 语义施加到内层
+// request.systemInstruction，与 gemini_handler 对 struct 的注入语义逐分支对齐：
+//   - 内层无 SI / 无 parts       → 补 {"parts":[{"text":SystemPrompt}]}
+//   - 有 parts 且 override 开    → 渠道提示词前置合并进第一个非空 text part
+//   - 全是空 text part 且 override 开 → 前插一个渠道提示词 part
+//   - 有 parts 且 override 关    → 客户端提示词原样保留
+//
+// 内层 SI 形状异常（非对象）时不碰，保真优先。任何 sjson/序列化失败都原样返回，
+// 注入失败不升级为请求失败。
+func injectEnvelopeSystemPrompt(info *relaycommon.RelayInfo, raw []byte) []byte {
+	sp := info.ChannelSetting.SystemPrompt
+	if sp == "" {
+		return raw
+	}
+	si := gjson.GetBytes(raw, "request.systemInstruction")
+	if si.Exists() && !si.IsObject() {
+		return raw
+	}
+	if !si.Exists() || len(si.Get("parts").Array()) == 0 {
+		created, err := common.Marshal(dto.GeminiChatContent{Parts: []dto.GeminiPart{{Text: sp}}})
+		if err != nil {
+			return raw
+		}
+		if updated, err := sjson.SetRawBytes(raw, "request.systemInstruction", created); err == nil {
+			return updated
+		}
+		return raw
+	}
+	if !info.ChannelSetting.SystemPromptOverride {
+		return raw
+	}
+	parts := si.Get("parts").Array()
+	for i, part := range parts {
+		if part.Get("text").String() == "" {
+			continue
+		}
+		merged := sp + "\n" + part.Get("text").String()
+		if updated, err := sjson.SetBytes(raw, fmt.Sprintf("request.systemInstruction.parts.%d.text", i), merged); err == nil {
+			return updated
+		}
+		return raw
+	}
+	// 全是空 text part：前插渠道提示词 part。原 part 以 gjson.Raw 原字节拼接，
+	// 不经 struct 往返（dto.GeminiPart 会丢未知字段）。
+	textJSON, err := json.Marshal(sp)
+	if err != nil {
+		return raw
+	}
+	elems := make([]string, 0, len(parts)+1)
+	elems = append(elems, `{"text":`+string(textJSON)+`}`)
+	for _, part := range parts {
+		elems = append(elems, part.Raw)
+	}
+	arr := []byte("[" + strings.Join(elems, ",") + "]")
+	if updated, err := sjson.SetRawBytes(raw, "request.systemInstruction.parts", arr); err == nil {
+		return updated
+	}
+	return raw
 }
 
 // agyEnvelope：agy CLI 的出站请求信封（真机抓包字段顺序一致：

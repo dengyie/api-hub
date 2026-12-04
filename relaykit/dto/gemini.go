@@ -7,7 +7,23 @@ import (
 
 	kitutil "github.com/dengyie/apihub/relaykit/relayconvert/kitutil"
 	"github.com/dengyie/apihub/relaykit/types"
+
+	"github.com/tidwall/gjson"
 )
+
+// IsAGyEnvelope：识别入站 body 是否已是 agy CLI 信封形状
+// {project, request:{contents}, …}。Gemini 原生 generateContent payload 顶层
+// 没有 project/request 字段；再验内层 request.contents 是数组（真机 agy 请求
+// 恒有），误判面趋零。验证层（helper）与 antigravity adaptor 共用同一判据，
+// 防两处漂移：验证层命中即解析内层做验证/计费，adaptor 命中即原文透传。
+func IsAGyEnvelope(body []byte) bool {
+	if !gjson.ValidBytes(body) {
+		return false
+	}
+	return gjson.GetBytes(body, "project").Exists() &&
+		gjson.GetBytes(body, "request").IsObject() &&
+		gjson.GetBytes(body, "request.contents").IsArray()
+}
 
 type GeminiChatRequest struct {
 	Requests           []GeminiChatRequest        `json:"requests,omitempty"` // For batch requests

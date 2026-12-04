@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -24,12 +25,13 @@ import (
 // 884354919052 客户端（真机探测确认 refresh_token 归属此 client，且刷新
 // 需要 client_secret）。若上游轮换 client，从新 agy 二进制重新提取即可。
 const (
-	antigravityOAuthTokenURL = "https://oauth2.googleapis.com/token"
-
 	defaultAntigravityOAuthClientID = "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com"
 	// 默认 secret 未知（agy 未内置明文/探测未配对成功）：渠道 key 必须显式提供
 	// oauth_client_secret，否则刷新链返回明确错误而不是拿默认值打上游。
 )
+
+// antigravityOAuthTokenURL：var 而非 const 仅为测试注入假端点（生产不改动）。
+var antigravityOAuthTokenURL = "https://oauth2.googleapis.com/token"
 
 type AntigravityCredentialRefreshOptions struct {
 	ResetCaches bool
@@ -84,6 +86,9 @@ func RefreshAntigravityChannelCredential(ctx context.Context, channelID int, opt
 	if err != nil {
 		return nil, nil, err
 	}
+	// CAS 基准：读到的 key 原文。回写用条件更新，防「OAuth 往返窗口内管理员
+	// 改 key 被旧凭据覆盖」与「双刷新并发把已轮换的 refresh_token 回退旧值」。
+	originalKey := strings.TrimSpace(ch.Key)
 	if strings.TrimSpace(oauthKey.RefreshToken) == "" {
 		return nil, nil, fmt.Errorf("antigravity channel: refresh_token is required to refresh credential")
 	}
@@ -114,8 +119,14 @@ func RefreshAntigravityChannelCredential(ctx context.Context, channelID int, opt
 		return nil, nil, err
 	}
 
-	if err := model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("key", string(encoded)).Error; err != nil {
-		return nil, nil, err
+	// 条件写（CAS）：key 已被并发修改（管理员换凭据/另一次刷新已回写）则放弃，
+	// 不覆盖。RowsAffected==0 是唯一可信的「期间被改过」信号。
+	update := model.DB.Model(&model.Channel{}).Where("id = ? AND key = ?", ch.Id, originalKey).Update("key", string(encoded))
+	if update.Error != nil {
+		return nil, nil, update.Error
+	}
+	if update.RowsAffected == 0 {
+		return nil, nil, fmt.Errorf("antigravity channel: channel key changed concurrently, refresh aborted")
 	}
 
 	if opts.ResetCaches {
@@ -182,18 +193,34 @@ func refreshAntigravityOAuthToken(
 	}
 	defer resp.Body.Close()
 
+	// 一次性读完（64KB 封顶）：错误分支要把 Google 的 error/error_description
+	// 带回（invalid_client / client_secret is missing 是 client 配对排查的
+	// 关键信息，只报 status=420 排不了障）。
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var oauthErr struct {
+			Error       string `json:"error"`
+			Description string `json:"error_description"`
+		}
+		detail := ""
+		if common.Unmarshal(body, &oauthErr) == nil && (oauthErr.Error != "" || oauthErr.Description != "") {
+			detail = fmt.Sprintf(" (%s: %s)", oauthErr.Error, oauthErr.Description)
+		}
+		return nil, fmt.Errorf("antigravity oauth refresh failed: status=%d%s", resp.StatusCode, detail)
+	}
+
 	var payload struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 		IDToken      string `json:"id_token"`
 		ExpiresIn    int    `json:"expires_in"`
 	}
-
-	if err := common.DecodeJson(resp.Body, &payload); err != nil {
+	if err := common.Unmarshal(body, &payload); err != nil {
 		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("antigravity oauth refresh failed: status=%d", resp.StatusCode)
 	}
 
 	if strings.TrimSpace(payload.AccessToken) == "" || payload.ExpiresIn <= 0 {

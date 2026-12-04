@@ -18,8 +18,8 @@ import (
 
 // agy（Antigravity）凭据自动刷新：逐行镜像 codex_credential_refresh_task.go
 // 的成熟模式。差异点只有阈值——Google consumer access_token 约 1 小时过期
-//（codex 是 24h），渠道 access_token 过期后持续 401 会触发自动禁用佐证
-//（600s 窗口 3 次）不可逆摘除渠道，因此必须赶在过期前续期。
+// （codex 是 24h），渠道 access_token 过期后持续 401 会触发自动禁用佐证
+// （600s 窗口 3 次）不可逆摘除渠道，因此必须赶在过期前续期。
 const (
 	antigravityCredentialRefreshTickInterval = 10 * time.Minute
 	antigravityCredentialRefreshThreshold    = 45 * time.Minute
@@ -57,6 +57,14 @@ func StartAntigravityCredentialAutoRefreshTask() {
 }
 
 func runAntigravityCredentialAutoRefreshOnce() {
+	// 单轮兜底 recover：panic 不能杀死 ticker goroutine（gopool worker 层的
+	// recover 会连带终结 for-range 循环），否则 token 过期 → 渠道批量 401 →
+	// 佐证自动摘除，一次 panic 演化成整批渠道下线。
+	defer func() {
+		if r := recover(); r != nil {
+			logger.LogError(context.Background(), fmt.Sprintf("antigravity credential auto-refresh: round panicked: %v", r))
+		}
+	}()
 	if !antigravityCredentialRefreshRunning.CompareAndSwap(false, true) {
 		return
 	}
