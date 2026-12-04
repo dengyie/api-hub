@@ -53,6 +53,14 @@ func StartCodexCredentialAutoRefreshTask() {
 }
 
 func runCodexCredentialAutoRefreshOnce() {
+	// 单轮兜底 recover：panic 不能杀死 ticker goroutine（gopool worker 层的
+	// recover 会连带终结 for-range 循环），否则一次 panic 后定时链静默死亡，
+	// 全部 codex 渠道凭据过期断链。
+	defer func() {
+		if r := recover(); r != nil {
+			logger.LogError(context.Background(), fmt.Sprintf("codex credential auto-refresh: round panicked: %v", r))
+		}
+	}()
 	if !codexCredentialRefreshRunning.CompareAndSwap(false, true) {
 		return
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,10 +16,12 @@ import (
 
 const (
 	codexOAuthClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
-	codexOAuthTokenURL = "https://auth.openai.com/oauth/token"
 	codexJWTClaimPath  = "https://api.openai.com/auth"
 	defaultHTTPTimeout = 20 * time.Second
 )
+
+// codexOAuthTokenURL：var 而非 const 仅为测试注入假端点（生产不改动）。
+var codexOAuthTokenURL = "https://auth.openai.com/oauth/token"
 
 type CodexOAuthTokenResult struct {
 	AccessToken  string
@@ -68,17 +71,34 @@ func refreshCodexOAuthToken(
 	}
 	defer resp.Body.Close()
 
+	// 一次性读完（64KB 封顶）且先判状态码再解码：错误分支要把 OpenAI 的
+	// error/error_description 带回（invalid_grant 等是凭据排查的关键信息）；
+	// 反过来先 DecodeJson 的话，网关/代理返回的非 JSON 错误页会把真实
+	// 状态码吞掉，只剩一个误导性的 JSON 解析错误。
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var oauthErr struct {
+			Error       string `json:"error"`
+			Description string `json:"error_description"`
+		}
+		detail := ""
+		if common.Unmarshal(body, &oauthErr) == nil && (oauthErr.Error != "" || oauthErr.Description != "") {
+			detail = fmt.Sprintf(" (%s: %s)", oauthErr.Error, oauthErr.Description)
+		}
+		return nil, fmt.Errorf("codex oauth refresh failed: status=%d%s", resp.StatusCode, detail)
+	}
+
 	var payload struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 		ExpiresIn    int    `json:"expires_in"`
 	}
-
-	if err := common.DecodeJson(resp.Body, &payload); err != nil {
+	if err := common.Unmarshal(body, &payload); err != nil {
 		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("codex oauth refresh failed: status=%d", resp.StatusCode)
 	}
 
 	if strings.TrimSpace(payload.AccessToken) == "" || strings.TrimSpace(payload.RefreshToken) == "" || payload.ExpiresIn <= 0 {
