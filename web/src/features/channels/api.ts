@@ -364,6 +364,17 @@ export async function getChannelKey(
 // Codex Channel Operations
 // ============================================================================
 
+export async function refreshAntigravityCredential(
+  channelId: number
+): Promise<CodexCredentialRefreshResponse> {
+  const res = await api.post(
+    `/api/channel/${channelId}/antigravity/refresh`,
+    {},
+    channelActionConfig()
+  )
+  return res.data
+}
+
 export async function refreshCodexCredential(
   channelId: number
 ): Promise<CodexCredentialRefreshResponse> {

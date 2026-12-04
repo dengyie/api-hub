@@ -39,6 +39,8 @@ export const CHANNEL_TYPE_HALO = 67
 
 export const CHANNEL_TYPE_FISH_AUDIO = 68
 
+export const CHANNEL_TYPE_ANTIGRAVITY = 69
+
 export const CHANNEL_TYPES = {
   0: 'Unknown',
   1: 'OpenAI',
@@ -105,6 +107,7 @@ export const CHANNEL_TYPES = {
   66: 'Fal',
   67: 'Halo',
   68: 'Fish Audio',
+  69: 'Antigravity (agy CLI)',
 } as const
 
 export type ChannelProviderPresentation = {
@@ -205,6 +208,9 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
   68: {
     descriptionKey: 'Connect to Fish Audio native text-to-speech services',
   },
+  69: {
+    descriptionKey: 'Relay Google Antigravity (agy CLI) using Gemini native requests',
+  },
 } satisfies Record<
   Exclude<keyof typeof CHANNEL_TYPES, 0 | typeof CHANNEL_TYPE_TASK_PLUGIN>,
   ChannelProviderPresentation
@@ -213,7 +219,7 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
 const CHANNEL_TYPE_DISPLAY_ORDER: number[] = [
   1, 14, 24, 33, 43, 3, 41, 17, 45, 25, 26, 23, 48, 60, 58, 59, 61, 42, 34, 20,
   4, 62, 40, 27, 15, 46, 18, 31, 35, 49, 19, 47, 37, 38, 39, 11, 8, 57, 22, 21,
-  44, 2, 5, 36, 50, 51, 52, 53, 54, 55, 56, 64, 65, 66, 67, 68,
+  44, 2, 5, 36, 50, 51, 52, 53, 54, 55, 56, 64, 65, 66, 67, 68, 69,
 ]
 
 export const CHANNEL_TYPE_OPTIONS: { value: number; label: string }[] = (() => {
@@ -621,6 +627,7 @@ export const TYPE_TO_KEY_PROMPT: Record<number, string> = {
   65: 'Enter System One gateway API key, or EMPTY for open endpoints',
   66: 'Enter Fal.ai API key (Key ...)',
   67: 'Enter halo.video API key (vgn_ ...)',
+  69: 'Paste Antigravity OAuth JSON credential (access_token / refresh_token / oauth_client_id / oauth_client_secret)',
 }
 
 export const CHANNEL_TYPE_WARNINGS: Record<number, string> = {

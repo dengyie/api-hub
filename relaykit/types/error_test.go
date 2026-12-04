@@ -46,3 +46,66 @@ func TestWithUpstreamErrorsPreserveEmptyTypeWhileDefaultingSerializedOutput(t *t
 	assert.Equal(t, string(ErrorTypeUpstreamError), claudeErr.ToClaudeError().Type)
 	assert.Equal(t, string(ErrorTypeUpstreamError), claudeErr.ToOpenAIError().Type)
 }
+
+// SetMessage 是控制器统一改写客户端错误正文的契约入口
+//（controller/relay.go / responses_websocket.go 的 clientFacingRelayMessage）。
+// 两个 To*Error 序列化器都必须尊重改写后的 e.Err，而不是回吐构造时
+// RelayError 里存的原始上游文案 —— 否则改写对 ErrorTypeOpenAIError /
+// ErrorTypeClaudeError 形态的错误静默失效。
+func TestSetMessageOverridesSerializerMessage(t *testing.T) {
+	t.Run("ToOpenAIError", func(t *testing.T) {
+		apiErr := WithOpenAIError(OpenAIError{
+			Message: "raw upstream message",
+			Type:    "upstream_error",
+			Code:    "some_code",
+		}, http.StatusBadRequest)
+		apiErr.SetMessage("client-facing message")
+
+		out := apiErr.ToOpenAIError()
+		assert.Equal(t, "client-facing message", out.Message)
+		assert.Equal(t, "upstream_error", out.Type)
+		assert.Equal(t, "some_code", out.Code)
+	})
+
+	t.Run("ToOpenAIError without SetMessage keeps upstream message", func(t *testing.T) {
+		apiErr := WithOpenAIError(OpenAIError{
+			Message: "raw upstream message",
+			Type:    "upstream_error",
+			Code:    "some_code",
+		}, http.StatusBadRequest)
+
+		assert.Equal(t, "raw upstream message", apiErr.ToOpenAIError().Message)
+	})
+
+	t.Run("ToClaudeError from OpenAI error", func(t *testing.T) {
+		apiErr := WithOpenAIError(OpenAIError{
+			Message: "raw upstream message",
+			Type:    "upstream_error",
+			Code:    "some_code",
+		}, http.StatusBadRequest)
+		apiErr.SetMessage("client-facing message")
+
+		out := apiErr.ToClaudeError()
+		assert.Equal(t, "client-facing message", out.Message)
+	})
+
+	t.Run("ToClaudeError from Claude error", func(t *testing.T) {
+		apiErr := WithClaudeError(ClaudeError{
+			Message: "raw upstream message",
+			Type:    "upstream_error",
+		}, http.StatusBadRequest)
+		apiErr.SetMessage("client-facing message")
+
+		out := apiErr.ToClaudeError()
+		assert.Equal(t, "client-facing message", out.Message)
+	})
+
+	t.Run("ToClaudeError without SetMessage keeps upstream message", func(t *testing.T) {
+		apiErr := WithClaudeError(ClaudeError{
+			Message: "raw upstream message",
+			Type:    "upstream_error",
+		}, http.StatusBadRequest)
+
+		assert.Equal(t, "raw upstream message", apiErr.ToClaudeError().Message)
+	})
+}

@@ -87,10 +87,10 @@ const (
 	// failover。专用码同时让 ClassifyBreakerEffect 能精确归类 BreakerSentinel
 	// （免费池 egress 轮转自愈，不硬熔断健康渠道）。
 	ErrorCodeUpstreamSentinelBlocked ErrorCode = "upstream_sentinel_blocked"
-	ErrorCodeEmptyResponse          ErrorCode = "empty_response"
-	ErrorCodeAwsInvokeError         ErrorCode = "aws_invoke_error"
-	ErrorCodeModelNotFound          ErrorCode = "model_not_found"
-	ErrorCodePromptBlocked          ErrorCode = "prompt_blocked"
+	ErrorCodeEmptyResponse           ErrorCode = "empty_response"
+	ErrorCodeAwsInvokeError          ErrorCode = "aws_invoke_error"
+	ErrorCodeModelNotFound           ErrorCode = "model_not_found"
+	ErrorCodePromptBlocked           ErrorCode = "prompt_blocked"
 	// ErrorCodeNoAvailableChannel 表示「该分组下没有任何能服务该模型的渠道」，
 	// 也就是 distributor 选不出渠道。**刻意与 ErrorCodeModelNotFound 分开。**
 	//
@@ -126,6 +126,11 @@ type NewAPIError struct {
 	errorCode      ErrorCode
 	StatusCode     int
 	Metadata       json.RawMessage
+
+	// messageOverridden marks client-facing message rewrites made via SetMessage.
+	// Relay-format serializers must preserve this override instead of returning
+	// the upstream RelayError message unchanged.
+	messageOverridden bool
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
@@ -205,6 +210,7 @@ func (e *NewAPIError) MaskSensitiveErrorWithStatusCode() string {
 
 func (e *NewAPIError) SetMessage(message string) {
 	e.Err = errors.New(message)
+	e.messageOverridden = true
 }
 
 func (e *NewAPIError) ToOpenAIError() OpenAIError {
@@ -213,6 +219,9 @@ func (e *NewAPIError) ToOpenAIError() OpenAIError {
 	case ErrorTypeOpenAIError:
 		if openAIError, ok := e.RelayError.(OpenAIError); ok {
 			result = openAIError
+			if e.messageOverridden {
+				result.Message = e.Error()
+			}
 		}
 	case ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {
@@ -256,6 +265,9 @@ func (e *NewAPIError) ToClaudeError() ClaudeError {
 	case ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {
 			result = claudeError
+			if e.messageOverridden {
+				result.Message = e.Error()
+			}
 		}
 	default:
 		result = ClaudeError{

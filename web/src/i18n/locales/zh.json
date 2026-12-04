@@ -1194,6 +1194,7 @@
     "Codex Account Status": "Codex 账号状态",
     "Codex channels do not support batch creation": "Codex 渠道不支持批量创建",
     "Codex channels use an OAuth JSON credential as the key.": "Codex 渠道使用 OAuth JSON 凭据作为密钥。",
+    "Antigravity channels use an OAuth JSON credential as the key.": "Antigravity 渠道使用 OAuth JSON 凭据作为密钥。",
     "Codex CLI Header Passthrough": "Codex CLI 请求头透传",
     "Codex credential must be a JSON object with access_token and account_id": "Codex 凭据必须是包含 access_token 和 account_id 的 JSON 对象",
     "Cohere": "Cohere",

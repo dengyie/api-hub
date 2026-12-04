@@ -1194,6 +1194,7 @@
     "Codex Account Status": "Codex Account Status",
     "Codex channels do not support batch creation": "Codex channels do not support batch creation",
     "Codex channels use an OAuth JSON credential as the key.": "Codex channels use an OAuth JSON credential as the key.",
+    "Antigravity channels use an OAuth JSON credential as the key.": "Antigravity channels use an OAuth JSON credential as the key.",
     "Codex CLI Header Passthrough": "Codex CLI Header Passthrough",
     "Codex credential must be a JSON object with access_token and account_id": "Codex credential must be a JSON object with access_token and account_id",
     "Cohere": "Cohere",

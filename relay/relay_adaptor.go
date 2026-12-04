@@ -10,6 +10,7 @@ import (
 	"github.com/dengyie/apihub/relay/channel"
 	"github.com/dengyie/apihub/relay/channel/advancedcustom"
 	"github.com/dengyie/apihub/relay/channel/ali"
+	"github.com/dengyie/apihub/relay/channel/antigravity"
 	"github.com/dengyie/apihub/relay/channel/aws"
 	"github.com/dengyie/apihub/relay/channel/baidu"
 	"github.com/dengyie/apihub/relay/channel/baidu_v2"
@@ -136,6 +137,8 @@ func GetAdaptor(apiType int) channel.Adaptor {
 		return &newapi.Adaptor{}
 	case constant.APITypeFishAudio:
 		return &fishaudio.Adaptor{}
+	case constant.APITypeAntigravity:
+		return &antigravity.Adaptor{}
 	}
 	return nil
 }

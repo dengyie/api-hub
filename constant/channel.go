@@ -70,6 +70,7 @@ const (
 	ChannelTypeFal            = 66
 	ChannelTypeHalo           = 67
 	ChannelTypeFishAudio      = 68
+	ChannelTypeAntigravity    = 69
 	ChannelTypeDummy          // this one is only for count, do not add any channel after this
 
 )
@@ -146,6 +147,7 @@ var ChannelBaseURLs = []string{
 	"https://queue.fal.run",                     //66
 	"https://halo.video",                        //67
 	"https://api.fish.audio",                    //68
+	"https://daily-cloudcode-pa.googleapis.com", //69
 }
 
 func GetChannelBaseURL(channelType int) string {
@@ -264,6 +266,7 @@ var ChannelTypeNames = map[int]string{
 	ChannelTypeFal:            "Fal",
 	ChannelTypeHalo:           "Halo",
 	ChannelTypeFishAudio:      "Fish Audio",
+	ChannelTypeAntigravity:    "Antigravity (agy CLI)",
 }
 
 func GetChannelTypeName(channelType int) string {

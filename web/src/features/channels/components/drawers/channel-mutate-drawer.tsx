@@ -134,6 +134,7 @@ import {
   getGroups,
   getPrefillGroups,
   getTaskPluginOptions,
+  refreshAntigravityCredential,
   refreshCodexCredential,
 } from '../../api'
 import {
@@ -157,6 +158,7 @@ import {
   FIELD_PLACEHOLDERS,
   MODEL_FETCHABLE_TYPES,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
+  CHANNEL_TYPE_ANTIGRAVITY,
 } from '../../constants'
 import { useChannelKeyDisclosure } from '../../hooks/use-channel-key-disclosure'
 import {
@@ -433,6 +435,10 @@ export function ChannelMutateDrawer({
   const canRevealChannelKey = currentUser?.role === ROLE.SUPER_ADMIN
   const [isCodexCredentialRefreshing, setIsCodexCredentialRefreshing] =
     useState(false)
+  const [
+    isAntigravityCredentialRefreshing,
+    setIsAntigravityCredentialRefreshing,
+  ] = useState(false)
   const initialModelsRef = useRef<string[]>([])
   const initialModelMappingRef = useRef<string>('')
   const initialStatusCodeMappingRef = useRef<string>('')
@@ -1209,6 +1215,25 @@ export function ChannelMutateDrawer({
       handleServerError(error, t('Refresh failed'))
     } finally {
       setIsCodexCredentialRefreshing(false)
+    }
+  }, [channelId, queryClient, t])
+
+  const handleRefreshAntigravityCredential = useCallback(async () => {
+    if (!channelId) return
+    setIsAntigravityCredentialRefreshing(true)
+    try {
+      const res = await refreshAntigravityCredential(channelId)
+      if (!res.success) {
+        throw createServerError(res, t('Failed to refresh credential'))
+      }
+      toast.success(t('Credential refreshed'))
+      queryClient.invalidateQueries({
+        queryKey: channelsQueryKeys.detail(channelId),
+      })
+    } catch (error) {
+      handleServerError(error, t('Refresh failed'))
+    } finally {
+      setIsAntigravityCredentialRefreshing(false)
     }
   }, [channelId, queryClient, t])
 
@@ -4686,6 +4711,47 @@ export function ChannelMutateDrawer({
                     <AlertDescription>
                       {t(
                         "Disclaimer: Personal use only. Do not distribute or share any credentials. This channel has prerequisites and requires prior setup; use it only if you understand the flow and risks, and comply with OpenAI's terms and policies. Credentials and configuration are for Codex CLI integration only, and are not intended for any other client, platform, or channel."
+                      )}
+                    </AlertDescription>
+                  </Alert>
+                </div>
+              )}
+
+              {currentType === CHANNEL_TYPE_ANTIGRAVITY && (
+                <div className='border-border/60 flex flex-col gap-3 border-y py-4'>
+                  <div className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
+                    <div className='text-muted-foreground text-xs'>
+                      {t(
+                        'Antigravity channels use an OAuth JSON credential as the key.'
+                      )}
+                    </div>
+                    <div className='flex flex-wrap items-center gap-2'>
+                      {isEditing && channelId && (
+                        <Button
+                          type='button'
+                          variant='outline'
+                          size='sm'
+                          onClick={handleRefreshAntigravityCredential}
+                          disabled={
+                            sensitiveLocked || isAntigravityCredentialRefreshing
+                          }
+                        >
+                          {isAntigravityCredentialRefreshing ? (
+                            <Loader2 className='mr-2 h-4 w-4 animate-spin' />
+                          ) : (
+                            <RefreshCw className='mr-2 h-4 w-4' />
+                          )}
+                          {isAntigravityCredentialRefreshing
+                            ? t('Refreshing...')
+                            : t('Refresh credential')}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  <Alert className='border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-50'>
+                    <AlertDescription>
+                      {t(
+                        "Disclaimer: Personal use only. Do not distribute or share any credentials. This channel has prerequisites and requires prior setup; use it only if you understand the flow and risks, and comply with Google's terms and policies. Credentials and configuration are for Antigravity CLI integration only, and are not intended for any other client, platform, or channel."
                       )}
                     </AlertDescription>
                   </Alert>

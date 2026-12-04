@@ -447,15 +447,28 @@ func isHydrationMessage(msg string) bool {
 // 蓝绿发布或重启后记录清空，续接请求便会被路由到当初产生该 call_id 的渠道之外，
 // 上游自然认不出这个 call_id。这类错误要能被单独识别，好在回给客户端时替换成
 // 有成因、有出路的说明，而不是把上游那句对使用者毫无信息量的话原样透出去。
+//
+// 仍刻意排除 401/403/429：这些码下的真实成因是凭据/权限/限流，与「会话状态丢失」
+// 无关，此时命中会把凭据错误改写成「不是你的凭据有问题」，误导客户端。
 func IsUpstreamToolCallStateLostError(err *types.NewAPIError) bool {
 	if err == nil {
+		return false
+	}
+	if err.StatusCode == http.StatusUnauthorized ||
+		err.StatusCode == http.StatusForbidden ||
+		err.StatusCode == http.StatusTooManyRequests {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "找不到可消费的工具调用状态") {
 		return true
 	}
-	if strings.Contains(msg, "工具调用状态") && strings.Contains(msg, "call_id") {
+	// 「工具调用状态」+「call_id」的组合必须再带明确的丢失语义，否则会把
+	// 「工具调用状态校验失败：call_id 不能为空」这类真实的客户端错误误判进来，
+	// 回给客户端一句「不是你的请求有问题，请重试」诱导无意义重试。
+	if strings.Contains(msg, "工具调用状态") && strings.Contains(msg, "call_id") &&
+		(strings.Contains(msg, "找不到") || strings.Contains(msg, "缺失") ||
+			strings.Contains(msg, "丢失") || strings.Contains(msg, "失效")) {
 		return true
 	}
 	return strings.Contains(msg, "no consumable tool call state") ||
