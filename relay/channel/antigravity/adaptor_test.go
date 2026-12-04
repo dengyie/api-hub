@@ -177,7 +177,7 @@ func TestUnwrappingBodyChunked(t *testing.T) {
 func TestUnwrappingBodyEOFPartialLine(t *testing.T) {
 	envelope := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"tail"}]}}]}}`
 	// 末尾 data 行无 \n\n，直接以 EOF 结束
-	u := newUnwrappingBody(newFakeBody("data: "+envelope))
+	u := newUnwrappingBody(newFakeBody("data: " + envelope))
 
 	var got strings.Builder
 	buf := make([]byte, 512)
@@ -251,6 +251,61 @@ func TestUnwrapHandlerMissingEnvelope(t *testing.T) {
 	_, apiErr := unwrapHandler(c, info, resp)
 	require.NotNil(t, apiErr)
 	assert.Contains(t, apiErr.Error(), "envelope missing")
+}
+
+// 入站已是 agy 信封（下游客户端就是 agy CLI）→ 原样透传，不再重包双层信封。
+func TestConvertGeminiRequestPassthroughAGyEnvelope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	envelope := `{"project":"aicode-consumers","requestId":"agent/aaaabbbb-cccc-dddd-eeee-ffff00001111/1733376000000/11112222-3333-4444-5555-666677778888/3","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]},"model":"gemini-4-hydrogen-high","userAgent":"antigravity","requestType":"agent"}`
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1beta/models/x:generateContent", strings.NewReader(envelope))
+
+	// 信封入站解不出裸 Gemini contents（外层无 contents），request 为空也不影响透传
+	info := minimalRelayInfo("gemini-4-hydrogen-high")
+	out, err := testAdaptor().ConvertGeminiRequest(c, info, &dto.GeminiChatRequest{})
+	require.NoError(t, err)
+
+	raw, ok := out.(json.RawMessage)
+	require.True(t, ok, "passthrough must return json.RawMessage, got %T", out)
+	assert.Equal(t, envelope, string(raw), "body must pass through verbatim")
+}
+
+// 普通 Gemini 入站仍走包壳路径（透传检测不得误判裸 Gemini payload）。
+func TestConvertGeminiRequestPlainGeminiStillWrapped(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	plain := `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1beta/models/x:generateContent", strings.NewReader(plain))
+
+	info := minimalRelayInfo("gemini-4-hydrogen-high")
+	out, err := testAdaptor().ConvertGeminiRequest(c, info, &dto.GeminiChatRequest{
+		Contents: []dto.GeminiChatContent{{Role: "user", Parts: []dto.GeminiPart{{Text: "hi"}}}},
+	})
+	require.NoError(t, err)
+	_, ok := out.(*agyEnvelope)
+	require.True(t, ok, "plain Gemini must still be wrapped, got %T", out)
+}
+
+// 非法形状伪装成信封（缺 request 对象 / 缺 project / 非 JSON）不得透传：
+// 空 contents 仍走明确的报错路径。
+func TestConvertGeminiRequestEnvelopeLookalikeStillErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	bodies := []string{
+		`{"request":{"contents":[]}}`,                    // 缺 project
+		`{"project":"aicode-consumers"}`,                 // 缺 request
+		`{"project":"aicode-consumers","request":"str"}`, // request 非对象
+		`not-json`, // 非 JSON
+		`{"project":"x","request":{"foo":1},"contents":null}`, // 形状像但内层不是 Gemini
+	}
+	for _, body := range bodies {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/v1beta/models/x:generateContent", strings.NewReader(body))
+		out, err := testAdaptor().ConvertGeminiRequest(c, minimalRelayInfo("gemini-4-hydrogen-high"), &dto.GeminiChatRequest{})
+		require.Error(t, err, "body %s must not pass through", body)
+		assert.Nil(t, out)
+		assert.Contains(t, err.Error(), "contents is required")
+	}
 }
 
 func TestParseOAuthKey(t *testing.T) {

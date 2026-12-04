@@ -1,17 +1,19 @@
 // Package antigravity：agy CLI（Google Antigravity）伪装通道。
 //
 // 上游与伪装特征（2026-12 agy 1.5.18 真机抓包，见 relay/channel/antigravity 包注释）：
-//   端点  POST {base}/v1internal:streamGenerateContent?alt=sse
-//         （base 默认 https://daily-cloudcode-pa.googleapis.com，consumer OAuth）
-//   伪装头 UA "antigravity/cli/1.5.18 (aidev_client; os_type=<os>; arch=<arch>;
-//         cl=<changelist>; auth_method=consumer)" + Bearer access_token
-//   入站  Gemini 原生 generateContent 格式（用户选择），出站前包一层 agy 专属
-//         request 信封：{project, requestId, request, model, userAgent, requestType}
-//   回包  每条 SSE data 是 {"response": {…GeminiChatResponse…}}，本包负责剥壳，
-//         让下游复用 gemini 渠道的原生 handler/用量统计。
+//
+//	端点  POST {base}/v1internal:streamGenerateContent?alt=sse
+//	      （base 默认 https://daily-cloudcode-pa.googleapis.com，consumer OAuth）
+//	伪装头 UA "antigravity/cli/1.5.18 (aidev_client; os_type=<os>; arch=<arch>;
+//	      cl=<changelist>; auth_method=consumer)" + Bearer access_token
+//	入站  Gemini 原生 generateContent 格式（用户选择），出站前包一层 agy 专属
+//	      request 信封：{project, requestId, request, model, userAgent, requestType}
+//	回包  每条 SSE data 是 {"response": {…GeminiChatResponse…}}，本包负责剥壳，
+//	      让下游复用 gemini 渠道的原生 handler/用量统计。
 package antigravity
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,12 +21,14 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/relay/channel"
 	relaycommon "github.com/dengyie/apihub/relay/common"
 	"github.com/dengyie/apihub/relaykit/dto"
 	"github.com/dengyie/apihub/relaykit/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // StreamAction 与非流式 action 常量在 constants.go（伪装身份常量归拢处）。
@@ -35,10 +39,21 @@ type Adaptor struct {
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {}
 
 // ConvertGeminiRequest：入站即 Gemini 原生格式（用户选择的直通形态）。
-// 传出前包 agy 信封（见 buildEnvelope），回包剥壳在 DoResponse。
+// 若入站 body 本来就是 agy 信封形状（下游客户端就是 agy CLI），原样透传不再
+// 重包（双层信封上游会拒）；普通 Gemini payload 传出前包 agy 信封（buildEnvelope），
+// 回包剥壳在 DoResponse。
 func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeminiChatRequest) (any, error) {
 	if request == nil {
 		return nil, errors.New("antigravity channel: request is nil")
+	}
+	// 信封透传检测读缓存的原始 body（BodyStorage 已被前置解析缓存，这里只取字节）；
+	// 任何读取失败都回退普通包壳路径，不影响原生 Gemini 入站。
+	if c != nil && c.Request != nil && c.Request.Body != nil {
+		if storage, err := common.GetBodyStorage(c); err == nil {
+			if raw, err := storage.Bytes(); err == nil && isAGyEnvelope(raw) {
+				return json.RawMessage(raw), nil
+			}
+		}
 	}
 	if len(request.Contents) == 0 {
 		return nil, errors.New("antigravity channel: contents is required")
@@ -46,16 +61,28 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 	return buildEnvelope(request, info), nil
 }
 
+// isAGyEnvelope：识别入站是否已是 agy CLI 信封形状。Gemini 原生
+// generateContent payload 顶层没有 project/request 字段；再验内层
+// request.contents 是数组（真机 agy 请求恒有），误判面趋零。
+func isAGyEnvelope(body []byte) bool {
+	if !gjson.ValidBytes(body) {
+		return false
+	}
+	return gjson.GetBytes(body, "project").Exists() &&
+		gjson.GetBytes(body, "request").IsObject() &&
+		gjson.GetBytes(body, "request.contents").IsArray()
+}
+
 // agyEnvelope：agy CLI 的出站请求信封（真机抓包字段顺序一致：
 // project, requestId, request, model, userAgent, requestType）。
 // 用 struct 而非 map：Go 序列化 map 按键字母序，与真机 wire 形状不一致。
 type agyEnvelope struct {
-	Project     string               `json:"project"`
-	RequestID   string               `json:"requestId"`
+	Project     string                 `json:"project"`
+	RequestID   string                 `json:"requestId"`
 	Request     *dto.GeminiChatRequest `json:"request"`
-	Model       string               `json:"model"`
-	UserAgent   string               `json:"userAgent"`
-	RequestType string               `json:"requestType"`
+	Model       string                 `json:"model"`
+	UserAgent   string                 `json:"userAgent"`
+	RequestType string                 `json:"requestType"`
 }
 
 // buildEnvelope：把裸 Gemini payload 包成 agy CLI 的 request 信封。

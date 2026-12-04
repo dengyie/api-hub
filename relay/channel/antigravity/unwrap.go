@@ -56,7 +56,7 @@ func unwrapHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 //
 // 做法：按 SSE 行扫描，`data:` 行解出 response 字段后重新封成裸 Gemini 帧
 // `data: {…}\n\n`；非 data 行（空行）原样保留。解析失败的 data 行原样透传
-//（与 gemini 渠道「非 JSON 行忽略」同一容错哲学；心跳/裸形状兼容）。
+// （与 gemini 渠道「非 JSON 行忽略」同一容错哲学；心跳/裸形状兼容）。
 const (
 	maxUnwrapLineLength = 16 << 20 // 16MB 单行上限，防御超长畸形流 OOM
 	readChunkSize       = 32 << 10 // 32KB 读缓存

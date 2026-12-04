@@ -16,9 +16,10 @@ var ModelList = []string{
 const ChannelName = "antigravity"
 
 // 伪装身份常量归拢：agy 升级抓包后只改本文件。
-//   cliVersion / clientChangelist —— UA "antigravity/cli/<ver> (…cl=<cl>…)"
-//   streamAction / nonStreamAction —— 上游 :action 端点（抓包仅实测流式）
-//   consumerProject —— 信封 project 字段与 service 侧 ProjectID 默认值同源
+//
+//	cliVersion / clientChangelist —— UA "antigravity/cli/<ver> (…cl=<cl>…)"
+//	streamAction / nonStreamAction —— 上游 :action 端点（抓包仅实测流式）
+//	consumerProject —— 信封 project 字段与 service 侧 ProjectID 默认值同源
 const (
 	cliVersion       = "1.5.18"
 	clientChangelist = "1030252320" // 真机抓包 UA cl=1030252320
