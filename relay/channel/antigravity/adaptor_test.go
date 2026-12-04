@@ -95,7 +95,8 @@ func TestSetupRequestHeader(t *testing.T) {
 }
 
 func TestSetupRequestHeaderInvalidKey(t *testing.T) {
-	info := minimalRelayInfoWithKey(`not-json`)
+	// `{` 开头按 OAuth JSON 解析：非法 JSON 必须拒绝
+	info := minimalRelayInfoWithKey(`{bad json`)
 	header := &http.Header{}
 	err := testAdaptor().SetupRequestHeader(testGinContext(), header, info)
 	require.Error(t, err)

@@ -4722,7 +4722,7 @@ export function ChannelMutateDrawer({
                   <div className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
                     <div className='text-muted-foreground text-xs'>
                       {t(
-                        'Antigravity channels use an OAuth JSON credential as the key.'
+                        'Key: OAuth JSON credential (direct Google upstream) or plain API key (agy-compatible relay upstream).'
                       )}
                     </div>
                     <div className='flex flex-wrap items-center gap-2'>

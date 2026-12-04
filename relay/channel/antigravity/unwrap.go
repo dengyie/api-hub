@@ -31,22 +31,69 @@ func unwrapHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	if resp.StatusCode >= 400 {
 		return gemini.GeminiTextGenerationHandler(c, info, resp)
 	}
+	raw, err := unwrapNonStreamBody(resp)
+	if err != nil {
+		return nil, err
+	}
+	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: io.NopCloser(bytes.NewReader(raw))}
+	return gemini.GeminiTextGenerationHandler(c, info, inner)
+}
+
+// unwrapChatStreamHandler：OpenAI/Claude 入站的流式回包。剥壳后喂 gemini 的
+// chat handler（内部 gemini→OpenAI 形状转换，Claude 由 info.RelayFormat 适配）。
+func unwrapChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
+	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: newUnwrappingBody(resp.Body)}
+	return gemini.GeminiChatStreamHandler(c, info, inner)
+}
+
+// unwrapChatHandler：OpenAI/Claude 入站的非流式回包，剥壳后走 chat handler。
+func unwrapChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
+	if resp.StatusCode >= 400 {
+		return gemini.GeminiChatHandler(c, info, resp)
+	}
+	raw, err := unwrapNonStreamBody(resp)
+	if err != nil {
+		return nil, err
+	}
+	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: io.NopCloser(bytes.NewReader(raw))}
+	return gemini.GeminiChatHandler(c, info, inner)
+}
+
+// unwrapResponsesStreamHandler / unwrapResponsesHandler：Responses API 入站
+// 的回包。剥壳后走 gemini 的 Responses handler（gemini→Responses 形状转换）。
+func unwrapResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
+	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: newUnwrappingBody(resp.Body)}
+	return gemini.GeminiResponsesStreamHandler(c, info, inner)
+}
+
+func unwrapResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
+	if resp.StatusCode >= 400 {
+		return gemini.GeminiResponsesHandler(c, info, resp)
+	}
+	raw, err := unwrapNonStreamBody(resp)
+	if err != nil {
+		return nil, err
+	}
+	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: io.NopCloser(bytes.NewReader(raw))}
+	return gemini.GeminiResponsesHandler(c, info, inner)
+}
+
+// unwrapNonStreamBody：非流式剥壳公共段。读全量 body，gjson.Raw 直接抽
+// response 原始字节（免一次 struct 解析 + 一次序列化，下游 handler 反正会
+// 完整解析这份 payload）；缺 response 字段报错。
+func unwrapNonStreamBody(resp *http.Response) ([]byte, *types.NewAPIError) {
 	raw, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	// gjson.Raw 直接抽 response 原始字节：免一次 struct 解析 + 一次序列化
-	//（下游 gemini handler 反正会完整解析这份 payload）。
 	response := gjson.GetBytes(raw, "response")
 	if !response.Exists() {
 		return nil, types.NewOpenAIError(
 			errors.New("antigravity channel: response envelope missing `response` field"),
 			types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	rebody := []byte(response.Raw)
-	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: io.NopCloser(bytes.NewReader(rebody))}
-	return gemini.GeminiTextGenerationHandler(c, info, inner)
+	return []byte(response.Raw), nil
 }
 
 // unwrappingBody：流式剥壳 reader。上游 SSE 形状（真机抓包）：

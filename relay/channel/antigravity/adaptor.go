@@ -25,8 +25,10 @@ import (
 	"github.com/dengyie/apihub/constant"
 	"github.com/dengyie/apihub/relay/channel"
 	relaycommon "github.com/dengyie/apihub/relay/common"
+	relayconstant "github.com/dengyie/apihub/relay/constant"
 	"github.com/dengyie/apihub/relaykit/dto"
 	"github.com/dengyie/apihub/relaykit/types"
+	"github.com/dengyie/apihub/service"
 	"github.com/dengyie/apihub/setting/reasoning"
 
 	"github.com/gin-gonic/gin"
@@ -285,8 +287,28 @@ func clientOS() string {
 	}
 }
 
+// convertToGeminiAndEnvelope：OpenAI/Claude/Responses 等异构入站统一走共享
+// 转换（与 gemini 渠道同一条链），产出 GeminiChatRequest 后包 agy 信封出站。
+func convertToGeminiAndEnvelope(c *gin.Context, info *relaycommon.RelayInfo, request any) (any, error) {
+	result, err := service.ConvertRequest(c, info, types.RelayFormatGemini, request)
+	if err != nil {
+		return nil, err
+	}
+	geminiRequest, ok := result.Value.(*dto.GeminiChatRequest)
+	if !ok {
+		return nil, fmt.Errorf("antigravity channel: expected Gemini generateContent request, got %T", result.Value)
+	}
+	if len(geminiRequest.Contents) == 0 {
+		return nil, errors.New("antigravity channel: contents is required")
+	}
+	return buildEnvelope(geminiRequest, info), nil
+}
+
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, req *dto.ClaudeRequest) (any, error) {
-	return nil, errors.New("antigravity channel: claude inbound not supported (gemini native only)")
+	if req == nil {
+		return nil, errors.New("antigravity channel: request is nil")
+	}
+	return convertToGeminiAndEnvelope(c, info, req)
 }
 
 func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.AudioRequest) (io.Reader, error) {
@@ -298,7 +320,10 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 }
 
 func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest) (any, error) {
-	return nil, errors.New("antigravity channel: openai inbound not supported (gemini native only)")
+	if request == nil {
+		return nil, errors.New("antigravity channel: request is nil")
+	}
+	return convertToGeminiAndEnvelope(c, info, request)
 }
 
 func (a *Adaptor) ConvertRerankRequest(c *gin.Context, relayMode int, request dto.RerankRequest) (any, error) {
@@ -310,7 +335,7 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 }
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
-	return nil, errors.New("antigravity channel: endpoint not supported")
+	return convertToGeminiAndEnvelope(c, info, &request)
 }
 
 // GetRequestURL：{base}/v1internal:streamGenerateContent?alt=sse（流式）
@@ -329,19 +354,21 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 //	UA  antigravity/cli/1.5.18 (aidev_client; os_type=darwin; arch=arm64; cl=…; auth_method=consumer)
 //	Bearer ya29.…（Google OAuth access token，凭据 JSON 自动刷新）
 //
-// apiKey 是渠道 key JSON（见 oauth.go ParseOAuthKey），这里取已刷新的 access_token。
+// 渠道 key 双模：
+//   - JSON（{"access_token":…}，ParseOAuthKey）→ Bearer 已刷新的 access_token
+//     （直连 Google consumer 上游，凭据自动刷新链服务此形态）
+//   - 纯文本 API key → Bearer 原文（上游为 agy 兼容中转站，key 即对方站令牌）
+//
+// UA 伪装与头集合两模一致（agy 上游按 UA 前缀识别客户端族）。
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, req)
 
-	key, err := ParseOAuthKey(info.ApiKey)
+	bearer, err := resolveBearer(info.ApiKey)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(key.AccessToken) == "" {
-		return errors.New("antigravity channel: access_token is empty (refresh credential first)")
-	}
 
-	req.Set("Authorization", "Bearer "+key.AccessToken)
+	req.Set("Authorization", "Bearer "+bearer)
 	// 伪装 UA 必须整头覆盖：channel.SetupApiRequestHeader 会带默认 Go UA，
 	// agy 上游按 UA 前缀识别客户端族（真机抓包仅见 antigravity/cli/… 一族）。
 	req.Set("User-Agent", fmt.Sprintf("antigravity/cli/%s (aidev_client; os_type=%s; arch=%s; cl=%s; auth_method=consumer)",
@@ -353,19 +380,55 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 	return nil
 }
 
+// resolveBearer：渠道 key → 出站 Bearer 值。`{` 开头按 OAuth JSON 解析
+// （取已刷新 access_token）；否则整 key 视为上游中转站的纯 API key。
+func resolveBearer(apiKey string) (string, error) {
+	trimmed := strings.TrimSpace(apiKey)
+	if trimmed == "" {
+		return "", errors.New("antigravity channel: empty channel key")
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return trimmed, nil
+	}
+	key, err := ParseOAuthKey(trimmed)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(key.AccessToken) == "" {
+		return "", errors.New("antigravity channel: access_token is empty (refresh credential first)")
+	}
+	return key.AccessToken, nil
+}
+
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
 	return channel.DoApiRequest(a, c, info, requestBody)
 }
 
-// DoResponse：回包剥 {"response": …} 信封后复用 gemini 渠道的原生 handler
-// （流式 GeminiTextGenerationStreamHandler / 非流式 GeminiTextGenerationHandler），
-// 用量统计、断流熔断与 gemini 渠道完全同构。
+// DoResponse：回包剥 {"response": …} 信封后复用 gemini 渠道的 handler。
+// 分支镜像 gemini 适配器（adaptor.go DoResponse），按入站 RelayMode 选 handler，
+// 与多格式入站（OpenAI/Claude/Responses/Gemini）一一对应：
+//   - RelayModeResponses → Responses 形状回包（Responses 入站）
+//   - RelayModeGemini    → Gemini 原生形状（agy 网关模式 / Gemini 原生入站）
+//   - 默认（chat completions 等）→ OpenAI 形状（streamResponseGeminiChat2OpenAI，
+//     Claude 入站由 handler 内部按 info.RelayFormat 适配）
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
 	// gemini 包避免反向依赖本包；剥壳 helper 放本包（unwrap.go），handler 转 gemini 包同名函数。
-	if info.IsStream {
-		return unwrapStreamHandler(c, info, resp)
+	if info.RelayMode == relayconstant.RelayModeResponses {
+		if info.IsStream {
+			return unwrapResponsesStreamHandler(c, info, resp)
+		}
+		return unwrapResponsesHandler(c, info, resp)
 	}
-	return unwrapHandler(c, info, resp)
+	if info.RelayMode == relayconstant.RelayModeGemini {
+		if info.IsStream {
+			return unwrapStreamHandler(c, info, resp)
+		}
+		return unwrapHandler(c, info, resp)
+	}
+	if info.IsStream {
+		return unwrapChatStreamHandler(c, info, resp)
+	}
+	return unwrapChatHandler(c, info, resp)
 }
 
 func (a *Adaptor) GetModelList() []string {

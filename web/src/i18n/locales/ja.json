@@ -1194,7 +1194,6 @@
     "Codex Account Status": "Codex アカウント状態",
     "Codex channels do not support batch creation": "Codex チャネルは一括作成をサポートしていません",
     "Codex channels use an OAuth JSON credential as the key.": "CodexチャネルはOAuth JSON認証情報をキーとして使用します。",
-    "Antigravity channels use an OAuth JSON credential as the key.": "AntigravityチャネルはOAuth JSON認証情報をキーとして使用します。",
     "Codex CLI Header Passthrough": "Codex CLI ヘッダーパススルー",
     "Codex credential must be a JSON object with access_token and account_id": "Codex 認証情報は access_token と account_id を含む JSON オブジェクトである必要があります",
     "Cohere": "Cohere",
@@ -2649,7 +2648,7 @@
     "footer.columns.related.links.oneApi": "1つのAPI",
     "footer.columns.related.title": "関連プロジェクト",
     "footer.defaultCopyright": "すべての権利を留保します。",
-    "footer.new\u0061pi.projectAttributionSuffix": "すべての権利を留保します。プロジェクトコントリビューターにより設計・開発されています。",
+    "footer.newapi.projectAttributionSuffix": "すべての権利を留保します。プロジェクトコントリビューターにより設計・開発されています。",
     "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.": "高度なカスタムチャネルでは、プロトコル変換を行わない /v1/responses ルートにのみ適用されます。",
     "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment": "2025 年 5 月 10 日以降に追加されたチャネルの場合、デプロイ時にモデル名から「.」を削除する必要はありません",
     "For private deployments, format: https://fastgpt.run/api/openapi": "プライベートデプロイメントの場合、形式: https://fastgpt.run/api/openapi",
@@ -6937,6 +6936,7 @@
     "Present upstream requests as Codex CLI or Claude Code; useful when the upstream gates every model by client fingerprint": "上流へのリクエストを Codex CLI または Claude Code として偽装します。上流がクライアント指纹で全モデルを阻止する場合に使用（例：hiyo）",
     "Codex CLI": "Codex CLI",
     "Claude Code": "Claude Code",
-    "Off (bare client)": "オフ（素のクライアント）"
+    "Off (bare client)": "オフ（素のクライアント）",
+    "Key: OAuth JSON credential (direct Google upstream) or plain API key (agy-compatible relay upstream).": "キー：OAuth JSONクレデンシャル（Google直接接続）またはプレーンAPIキー（agy互換中継サーバー上流）。"
   }
 }

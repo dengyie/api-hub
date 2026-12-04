@@ -627,7 +627,7 @@ export const TYPE_TO_KEY_PROMPT: Record<number, string> = {
   65: 'Enter System One gateway API key, or EMPTY for open endpoints',
   66: 'Enter Fal.ai API key (Key ...)',
   67: 'Enter halo.video API key (vgn_ ...)',
-  69: 'Paste Antigravity OAuth JSON credential (access_token / refresh_token / oauth_client_id / oauth_client_secret)',
+  69: 'Paste Antigravity OAuth JSON credential (access_token / refresh_token / oauth_client_id / oauth_client_secret), or a plain API key if the upstream is an agy-compatible relay',
 }
 
 export const CHANNEL_TYPE_WARNINGS: Record<number, string> = {

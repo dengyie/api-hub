@@ -739,19 +739,23 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 		}
 	}
 
-	// Antigravity OAuth key validation (optional, only when JSON object is provided)
+	// Antigravity key validation supports two upstream modes:
+	// plain API key for an agy-compatible relay, or OAuth JSON for direct
+	// Google consumer upstream. JSON remains strict because the refresh task
+	// relies on refresh_token, while plain text is passed through as-is.
 	if channel.Type == constant.ChannelTypeAntigravity {
 		trimmedKey := strings.TrimSpace(channel.Key)
 		if isAdd || trimmedKey != "" {
-			if !strings.HasPrefix(trimmedKey, "{") {
-				return fmt.Errorf("Antigravity key must be a valid JSON object")
-			}
-			var keyMap map[string]any
-			if err := common.Unmarshal([]byte(trimmedKey), &keyMap); err != nil {
-				return fmt.Errorf("Antigravity key must be a valid JSON object")
-			}
-			if v, ok := keyMap["refresh_token"]; !ok || v == nil || strings.TrimSpace(fmt.Sprintf("%v", v)) == "" {
-				return fmt.Errorf("Antigravity key JSON must include refresh_token")
+			if strings.HasPrefix(trimmedKey, "{") {
+				var keyMap map[string]any
+				if err := common.Unmarshal([]byte(trimmedKey), &keyMap); err != nil {
+					return fmt.Errorf("Antigravity key must be a valid JSON object or plain API key")
+				}
+				if v, ok := keyMap["refresh_token"]; !ok || v == nil || strings.TrimSpace(fmt.Sprintf("%v", v)) == "" {
+					return fmt.Errorf("Antigravity key JSON must include refresh_token")
+				}
+			} else if trimmedKey == "" {
+				return fmt.Errorf("Antigravity key must be a valid JSON object or plain API key")
 			}
 		}
 	}

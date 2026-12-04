@@ -1194,7 +1194,6 @@
     "Codex Account Status": "Codex Account Status",
     "Codex channels do not support batch creation": "Codex channels do not support batch creation",
     "Codex channels use an OAuth JSON credential as the key.": "Codex channels use an OAuth JSON credential as the key.",
-    "Antigravity channels use an OAuth JSON credential as the key.": "Antigravity channels use an OAuth JSON credential as the key.",
     "Codex CLI Header Passthrough": "Codex CLI Header Passthrough",
     "Codex credential must be a JSON object with access_token and account_id": "Codex credential must be a JSON object with access_token and account_id",
     "Cohere": "Cohere",
@@ -2651,7 +2650,7 @@
     "footer.columns.related.links.oneApi": "One API",
     "footer.columns.related.title": "Related Projects",
     "footer.defaultCopyright": "All rights reserved.",
-    "footer.new\u0061pi.projectAttributionSuffix": "All rights reserved. Designed and developed by the project contributors.",
+    "footer.newapi.projectAttributionSuffix": "All rights reserved. Designed and developed by the project contributors.",
     "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.": "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.",
     "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment": "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment",
     "For private deployments, format: https://fastgpt.run/api/openapi": "For private deployments, format: https://fastgpt.run/api/openapi",
@@ -6939,6 +6938,7 @@
     "Present upstream requests as Codex CLI or Claude Code; useful when the upstream gates every model by client fingerprint": "Present upstream requests as Codex CLI or Claude Code; useful when the upstream gates every model by client fingerprint",
     "Codex CLI": "Codex CLI",
     "Claude Code": "Claude Code",
-    "Off (bare client)": "Off (bare client)"
+    "Off (bare client)": "Off (bare client)",
+    "Key: OAuth JSON credential (direct Google upstream) or plain API key (agy-compatible relay upstream).": "Key: OAuth JSON credential (direct Google upstream) or plain API key (agy-compatible relay upstream)."
   }
 }
