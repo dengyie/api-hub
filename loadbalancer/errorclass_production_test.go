@@ -598,4 +598,8 @@ func TestModelOffCoarena_Issue401(t *testing.T) {
 	// 普通 400 / 无关 "turn off" 措辞不得误伤。
 	assert.False(t, IsUpstreamGatewayModelDisabled(newTextError("Invalid API key provided", http.StatusBadRequest)))
 	assert.False(t, IsUpstreamGatewayModelDisabled(newTextError("Please turn off reasoning mode", http.StatusBadRequest)))
+	// "is turned off on the" 是中性短语：主语不是 model 时不得归入模型禁用，
+	// 否则账号/推理模式类的 400 会触发无意义换渠道重试和健康渠道的模型级冷却。
+	assert.False(t, IsUpstreamGatewayModelDisabled(newTextError("Reasoning mode is turned off on the account. Please enable it in settings.", http.StatusBadRequest)))
+	assert.False(t, IsUpstreamGatewayModelDisabled(newTextError("SSE streaming is turned off on the free plan.", http.StatusBadRequest)))
 }

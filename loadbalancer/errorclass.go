@@ -1163,7 +1163,10 @@ func IsUpstreamGatewayModelDisabled(err *types.NewAPIError) bool {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "is turned off on the") ||
+	// "is turned off on the" 要求与 "model" 同句共现：该短语本身是中性英文，
+	// 上游可能用它描述账号/推理模式等非模型对象（如 "Reasoning mode is turned
+	// off on the account"），那种 400 换渠道重试无意义，还会误伤健康渠道的模型级冷却。
+	return (strings.Contains(msg, "model") && strings.Contains(msg, "is turned off on the")) ||
 		strings.Contains(msg, "model_off") ||
 		strings.Contains(msg, "disabled on this gateway") ||
 		strings.Contains(msg, "model is disabled") ||
