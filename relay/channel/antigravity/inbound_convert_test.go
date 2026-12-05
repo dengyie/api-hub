@@ -251,3 +251,39 @@ func TestDoResponseOpenAIBranchMissingEnvelopeField(t *testing.T) {
 	require.NotNil(t, apiErr)
 	assert.Contains(t, apiErr.Error(), "response")
 }
+
+// 防御分支（正常流不可达：relay 层六个调用点都有 200 门）：上游 >=400 错误体
+// 走 RelayErrorHandler 保真返回，不得误解析为空回复或断流噪声。
+func TestDoResponseUpstreamErrorFidelity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name string
+		mode int
+		body string
+	}{
+		{"gemini-stream", relayconstant.RelayModeGemini, `{"error":{"message":"relay upstream quota exceeded","type":"quota"},"traceId":"tr-err"}`},
+		{"chat-nonstream", relayconstant.RelayModeChatCompletions, `{"error":{"message":"bad api key","code":"invalid_key"}}`},
+		{"responses-nonstream", relayconstant.RelayModeResponses, `{"error":{"message":"model not found","code":"model_404"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+			info := minimalRelayInfo("gemini-4-hydrogen-high")
+			info.RelayMode = tc.mode
+
+			resp := &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Header:     http.Header{},
+				Body:       io.NopCloser(bytes.NewReader([]byte(tc.body))),
+			}
+			usage, apiErr := testAdaptor().DoResponse(c, resp, info)
+			require.NotNil(t, apiErr)
+			assert.Nil(t, usage)
+			assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+			// 上游错误详情必须保真透传
+			assert.Contains(t, apiErr.Error(), "message")
+		})
+	}
+}

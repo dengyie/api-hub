@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"github.com/dengyie/apihub/relay/channel/gemini"
 	relaycommon "github.com/dengyie/apihub/relay/common"
 	"github.com/dengyie/apihub/relaykit/types"
+	"github.com/dengyie/apihub/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -19,20 +21,32 @@ import (
 // "metadata": …}（非流式是整个 body 包一层）。剥壳后与 gemini 渠道的原生
 // handler 完全同构 —— 用量统计/断流熔断/finishReason 语义都复用。
 
+// relayUpstreamError：上游 4xx/5xx 防御路径。正常流里 relay 层六个 DoResponse
+// 调用点都有 200 门（非 200 走 RelayErrorHandler，到不了这里），此分支只为
+// 未来新增调用点漏检时兜底——gemini handler 内部不检查 StatusCode（非流式
+// 直接 unmarshal、流式直接当 SSE 扫），裸传会把错误体误解析成空回复/断流
+// 噪声并丢失上游错误详情，所以这里与调用点同款走 RelayErrorHandler 保真。
+func relayUpstreamError(resp *http.Response) (any, *types.NewAPIError) {
+	if apiErr := service.RelayErrorHandler(context.Background(), resp, true); apiErr != nil {
+		return nil, apiErr
+	}
+	return nil, types.NewOpenAIError(
+		errors.New("antigravity channel: upstream error response"), types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
+}
+
 // unwrapStreamHandler：流式。逐行剥 "response" 信封后喂 gemini 原生流式 handler。
 func unwrapStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
 	if resp.StatusCode >= 400 {
-		return gemini.GeminiTextGenerationStreamHandler(c, info, resp)
+		return relayUpstreamError(resp)
 	}
 	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: newUnwrappingBody(resp.Body)}
 	return gemini.GeminiTextGenerationStreamHandler(c, info, inner)
 }
 
 // unwrapHandler：非流式。读全量 body 剥壳后走 gemini 原生非流式 handler。
-// 上游错误（4xx/5xx）不包信封：原样交给 gemini handler 走错误路径。
 func unwrapHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
 	if resp.StatusCode >= 400 {
-		return gemini.GeminiTextGenerationHandler(c, info, resp)
+		return relayUpstreamError(resp)
 	}
 	raw, err := unwrapNonStreamBody(resp)
 	if err != nil {
@@ -46,7 +60,7 @@ func unwrapHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 // chat handler（内部 gemini→OpenAI 形状转换，Claude 由 info.RelayFormat 适配）。
 func unwrapChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
 	if resp.StatusCode >= 400 {
-		return gemini.GeminiChatStreamHandler(c, info, resp)
+		return relayUpstreamError(resp)
 	}
 	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: newUnwrappingBody(resp.Body)}
 	return gemini.GeminiChatStreamHandler(c, info, inner)
@@ -55,7 +69,7 @@ func unwrapChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 // unwrapChatHandler：OpenAI/Claude 入站的非流式回包，剥壳后走 chat handler。
 func unwrapChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
 	if resp.StatusCode >= 400 {
-		return gemini.GeminiChatHandler(c, info, resp)
+		return relayUpstreamError(resp)
 	}
 	raw, err := unwrapNonStreamBody(resp)
 	if err != nil {
@@ -69,7 +83,7 @@ func unwrapChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 // 的回包。剥壳后走 gemini 的 Responses handler（gemini→Responses 形状转换）。
 func unwrapResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
 	if resp.StatusCode >= 400 {
-		return gemini.GeminiResponsesStreamHandler(c, info, resp)
+		return relayUpstreamError(resp)
 	}
 	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: newUnwrappingBody(resp.Body)}
 	return gemini.GeminiResponsesStreamHandler(c, info, inner)
@@ -77,7 +91,7 @@ func unwrapResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 
 func unwrapResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
 	if resp.StatusCode >= 400 {
-		return gemini.GeminiResponsesHandler(c, info, resp)
+		return relayUpstreamError(resp)
 	}
 	raw, err := unwrapNonStreamBody(resp)
 	if err != nil {
