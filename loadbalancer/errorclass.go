@@ -1147,12 +1147,25 @@ func IsUpstreamModelUnavailableError(err *types.NewAPIError) bool {
 // 俄语措辞来自渠道 #425（2026-11-28 生产实测）：glm-5.3-flash 返回
 // 400「Модель glm-5.3-flash сейчас недоступна」，一天数十次；400 不在默认重试状态码内，
 // 未识别时直接回给客户端。要求同时出现「модель」，避免误伤其它「недоступн*」措辞。
+//
+// 生产实测（2026-12-05 渠道 #401 coarena.ai）：上游返回 HTTP 400 + 结构化 code
+// `model_off`，报文 "MiniMax M3.1 Flash (minimax-m3-1-flash) is turned off on the
+// Coarena Model API right now. Pick another model ... or try again later."。
+// 旧分类器全漏，400 落在 status_not_retryable 直接打给客户端；而同一模型在
+// #330 等渠道当时持续成功——必须换渠道重试。措辞含 "try again later" 说明
+// 可能临时下架，故归入本判据（换渠道重试 + 模型级冷却，绝不不可逆自动禁用）。
 func IsUpstreamGatewayModelDisabled(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
+	if strings.EqualFold(string(err.GetErrorCode()), "model_off") ||
+		strings.Contains(strings.ToLower(relayErrorCodeString(err.RelayError)), "model_off") {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "disabled on this gateway") ||
+	return strings.Contains(msg, "is turned off on the") ||
+		strings.Contains(msg, "model_off") ||
+		strings.Contains(msg, "disabled on this gateway") ||
 		strings.Contains(msg, "model is disabled") ||
 		strings.Contains(msg, "model_is_disabled") ||
 		strings.Contains(msg, "model is not available") ||

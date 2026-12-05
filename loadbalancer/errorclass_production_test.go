@@ -569,3 +569,33 @@ func TestZCodeBalanceDepletionAndPlanExclusionProduction(t *testing.T) {
 	assert.True(t, IsUpstreamGatewayModelDisabled(planExcludedSSE))
 	assert.True(t, IsUpstreamModelUnavailableError(planExcludedSSE))
 }
+
+// TestModelOffCoarena_Issue401 钉住 #401 coarena.ai 的上游关停报文。
+//
+// 生产实测（2026-12-05）：HTTP 400 + 结构化 code `model_off`，报文
+// "MiniMax M3.1 Flash (minimax-m3-1-flash) is turned off on the Coarena Model
+// API right now. Pick another model ... or try again later."。旧分类器全漏，
+// 400 落在 status_not_retryable 直接打给客户端；同期同一模型在 #330 持续成功。
+// 措辞含 "try again later"，故归入「上游网关模型禁用」：换渠道重试 + 模型级
+// 冷却，绝不整渠道不可逆自动禁用（自动禁用守卫已显式排除该判据）。
+func TestModelOffCoarena_Issue401(t *testing.T) {
+	const message = "MiniMax M3.1 Flash (minimax-m3-1-flash) is turned off on the Coarena Model API right now. Pick another model (GET /api/v1/models lists the ones that are on), or try again later."
+	cases := []*types.NewAPIError{
+		// 纯文本形态（newTextError 用 ErrorCodeBadResponseBody）。
+		newTextError(message, http.StatusBadRequest),
+		// 结构化 code 形态：上游 OpenAI 兼容 body 的 code=model_off。
+		types.WithOpenAIError(types.OpenAIError{
+			Message: message,
+			Code:    "model_off",
+		}, http.StatusBadRequest),
+	}
+	for i, err := range cases {
+		assert.True(t, IsUpstreamGatewayModelDisabled(err), "case %d 应判为上游网关模型禁用", i)
+		assert.True(t, IsUpstreamRelayError(err), "case %d 应触发换渠道重试", i)
+		assert.True(t, IsUpstreamModelUnavailableError(err), "case %d 应走 model_unavailable_retry", i)
+	}
+
+	// 普通 400 / 无关 "turn off" 措辞不得误伤。
+	assert.False(t, IsUpstreamGatewayModelDisabled(newTextError("Invalid API key provided", http.StatusBadRequest)))
+	assert.False(t, IsUpstreamGatewayModelDisabled(newTextError("Please turn off reasoning mode", http.StatusBadRequest)))
+}
