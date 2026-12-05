@@ -21,6 +21,9 @@ import (
 
 // unwrapStreamHandler：流式。逐行剥 "response" 信封后喂 gemini 原生流式 handler。
 func unwrapStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
+	if resp.StatusCode >= 400 {
+		return gemini.GeminiTextGenerationStreamHandler(c, info, resp)
+	}
 	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: newUnwrappingBody(resp.Body)}
 	return gemini.GeminiTextGenerationStreamHandler(c, info, inner)
 }
@@ -42,6 +45,9 @@ func unwrapHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 // unwrapChatStreamHandler：OpenAI/Claude 入站的流式回包。剥壳后喂 gemini 的
 // chat handler（内部 gemini→OpenAI 形状转换，Claude 由 info.RelayFormat 适配）。
 func unwrapChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
+	if resp.StatusCode >= 400 {
+		return gemini.GeminiChatStreamHandler(c, info, resp)
+	}
 	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: newUnwrappingBody(resp.Body)}
 	return gemini.GeminiChatStreamHandler(c, info, inner)
 }
@@ -62,6 +68,9 @@ func unwrapChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 // unwrapResponsesStreamHandler / unwrapResponsesHandler：Responses API 入站
 // 的回包。剥壳后走 gemini 的 Responses handler（gemini→Responses 形状转换）。
 func unwrapResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (any, *types.NewAPIError) {
+	if resp.StatusCode >= 400 {
+		return gemini.GeminiResponsesStreamHandler(c, info, resp)
+	}
 	inner := &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: newUnwrappingBody(resp.Body)}
 	return gemini.GeminiResponsesStreamHandler(c, info, inner)
 }

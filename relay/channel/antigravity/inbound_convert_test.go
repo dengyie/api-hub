@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/dengyie/apihub/constant"
-	relaycommon "github.com/dengyie/apihub/relay/common"
 	relayconstant "github.com/dengyie/apihub/relay/constant"
 	"github.com/dengyie/apihub/relaykit/dto"
 	"github.com/dengyie/apihub/relaykit/types"
@@ -251,12 +250,4 @@ func TestDoResponseOpenAIBranchMissingEnvelopeField(t *testing.T) {
 	_, apiErr := testAdaptor().DoResponse(c, resp, info)
 	require.NotNil(t, apiErr)
 	assert.Contains(t, apiErr.Error(), "response")
-}
-
-// RelayInfo 便捷构造：RelayFormat 覆盖用（避免 testhelper 改动影响旧测试）。
-func newRelayInfoForFormat(model string, mode int, format types.RelayFormat) *relaycommon.RelayInfo {
-	info := minimalRelayInfo(model)
-	info.RelayMode = mode
-	info.RelayFormat = format
-	return info
 }
