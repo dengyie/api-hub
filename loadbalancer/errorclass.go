@@ -679,6 +679,9 @@ func IsUpstreamRelayError(err *types.NewAPIError) bool {
 	if IsUpstreamSessionTurnLimitError(err) {
 		return false
 	}
+	if IsUpstreamContextWindowExceededError(err) {
+		return false
+	}
 	if IsRoutingExhaustedError(err) {
 		return true
 	}
@@ -882,6 +885,44 @@ func IsUpstreamMaxTokensTooLarge(err *types.NewAPIError) bool {
 		if strings.Contains(msg, phrase) {
 			return true
 		}
+	}
+	return false
+}
+
+// IsUpstreamContextWindowExceededError 判断是否为输入超过单渠道模型上下文窗口上限的 400/413/422 错误
+// （如 #90 返回 HTTP 400 + code="context_window_exceeded": "The input exceeds the model's context window: 164221 > 128000"）。
+// 这类错误源于单渠道上游窗口配置较小而非渠道损坏：应允许换更大窗口的候选渠道重试，
+// 但绝不可计入渠道熔断或触发不可逆自动禁用。
+func IsUpstreamContextWindowExceededError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	switch err.StatusCode {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+	default:
+		return false
+	}
+	for _, rawCode := range []string{string(err.GetErrorCode()), relayErrorCodeString(err.RelayError)} {
+		switch strings.ToLower(strings.TrimSpace(rawCode)) {
+		case "context_window_exceeded", "context_length_exceeded":
+			return true
+		}
+	}
+	hasWindowPhrase := func(msg string) bool {
+		if msg == "" {
+			return false
+		}
+		return strings.Contains(msg, "exceeds the model's context window") ||
+			strings.Contains(msg, "exceeds the context window") ||
+			strings.Contains(msg, "maximum context length") ||
+			strings.Contains(msg, "context_window_exceeded") ||
+			strings.Contains(msg, "context_length_exceeded")
+	}
+	if hasWindowPhrase(strings.ToLower(err.Error())) {
+		return true
+	}
+	if _, _, message, ok := openAIErrorFields(err.RelayError); ok && hasWindowPhrase(message) {
+		return true
 	}
 	return false
 }

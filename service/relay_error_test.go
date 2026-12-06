@@ -229,6 +229,7 @@ func TestDecideRelayRetryReasons(t *testing.T) {
 		{name: "upstream model temporarily unavailable 400 retries", err: types.NewOpenAIError(errors.New("模型 'deepseek-v4-pro-free' 暂不可用，请稍后重试。"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest), retries: 1, want: PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}},
 		{name: "upstream user type restriction 400 retries", err: types.NewOpenAIError(errors.New("model glm-5.3 is not allowed for user type personal_free_user"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest), retries: 1, want: PolicyDecision{Action: "retry", Reason: "upstream_permission_denied", Source: "loadbalancer"}},
 		{name: "empty stream budget exhausted never retries", err: types.NewErrorWithStatusCode(&loadbalancer.EmptyStreamBudgetError{ChannelID: 1}, types.ErrorCodeEmptyStreamBudgetExhausted, http.StatusBadGateway, types.ErrOptionWithSkipRetry()), retries: 3, want: PolicyDecision{Action: "stop", Reason: "empty_stream_budget_exhausted", Source: "loadbalancer"}},
+		{name: "retry safety deadline exceeded never retries", err: types.NewErrorWithStatusCode(&loadbalancer.RetryDeadlineError{ChannelID: 1}, types.ErrorCodeRetryDeadlineExceeded, http.StatusGatewayTimeout, types.ErrOptionWithSkipRetry()), retries: 3, want: PolicyDecision{Action: "stop", Reason: "retry_deadline_exceeded", Source: "loadbalancer"}},
 		{name: "empty stream still retries", err: types.NewErrorWithStatusCode(&loadbalancer.EmptyStreamError{ChannelID: 1}, types.ErrorCodeBadResponseBody, http.StatusBadGateway), retries: 2, want: PolicyDecision{Action: "retry", Reason: "empty_stream", Source: "loadbalancer"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -329,6 +330,12 @@ func TestShouldDisableChannelSkipsClientAbortAndEmptyStream(t *testing.T) {
 		&loadbalancer.EmptyStreamBudgetError{ChannelID: 1},
 		types.ErrorCodeEmptyStreamBudgetExhausted,
 		http.StatusBadGateway,
+		types.ErrOptionWithSkipRetry(),
+	)))
+	assert.False(t, ShouldDisableChannel(0, types.NewErrorWithStatusCode(
+		&loadbalancer.RetryDeadlineError{ChannelID: 1},
+		types.ErrorCodeRetryDeadlineExceeded,
+		http.StatusGatewayTimeout,
 		types.ErrOptionWithSkipRetry(),
 	)))
 }
@@ -869,5 +876,37 @@ func TestContextualReasoningHydrationOpaque400(t *testing.T) {
 			assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}, d248.PolicyDecision)
 			assert.Equal(t, BreakerRelay, d248.BreakerEffect)
 		}
+	})
+
+	t.Run("#369 中文模型接口不受支持 400 不得被水合失败劫持，保持 BreakerRelay 正常熔断", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		common.SetContextKey(c, constant.ContextKeyResponsesHadReasoning, true)
+		err := types.WithOpenAIError(types.OpenAIError{
+			Type:    "new_api_error",
+			Code:    "relay_request_failed",
+			Message: "请求参数或模型接口不受支持，请核对模型与接口",
+		}, http.StatusBadRequest)
+		assert.False(t, IsContextualReasoningHydration(c, err))
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}, decision.PolicyDecision)
+		assert.Equal(t, BreakerRelay, decision.BreakerEffect)
+		assert.False(t, decision.StripResponsesReasoning)
+		assert.False(t, decision.ClearChannelAffinity)
+	})
+
+	t.Run("#90 超上下文窗 400 允许换更大窗口渠道重试，绝不触发熔断", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		common.SetContextKey(c, constant.ContextKeyResponsesHadReasoning, true)
+		err := types.WithOpenAIError(types.OpenAIError{
+			Type:    "new_api_error",
+			Code:    "context_window_exceeded",
+			Message: "The input exceeds the model's context window: DeepSeek-V4.1-Flash: 164221 > 128000",
+		}, http.StatusBadRequest)
+		assert.False(t, IsContextualReasoningHydration(c, err))
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "context_window_exceeded", Source: "loadbalancer"}, decision.PolicyDecision)
+		assert.Equal(t, BreakerNone, decision.BreakerEffect)
+		assert.False(t, decision.IsPreStreamNonTTFT)
+		assert.False(t, decision.StripResponsesReasoning)
 	})
 }

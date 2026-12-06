@@ -874,6 +874,9 @@ func (p *Policy) Resolve(channelID int) ChannelPolicy {
 	if cp.Breaker.PerModel != nil {
 		resolved.Breaker.PerModel = cp.Breaker.PerModel
 	}
+	if cp.SelfHealingQuotaCooldownSeconds != 0 {
+		resolved.SelfHealingQuotaCooldownSeconds = cp.SelfHealingQuotaCooldownSeconds
+	}
 	if len(cp.PrioritySchedules) > 0 {
 		resolved.PrioritySchedules = append([]PrioritySchedule(nil), cp.PrioritySchedules...)
 	}

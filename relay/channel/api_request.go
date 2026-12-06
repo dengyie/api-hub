@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"regexp"
 	"strings"
 	"sync"
@@ -722,7 +723,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	}
 
-	resp, err := relayClient.Do(req)
+	resp, err := doRequestWithStaleConnRetry(c, &relayClient, req, &headerTimedOut)
 	if headerTimer != nil {
 		headerTimer.Stop()
 	}
@@ -797,6 +798,55 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	_ = req.Body.Close()
 	_ = c.Request.Body.Close()
 	return resp, nil
+}
+
+const staleConnRetryMaxElapsed = 3 * time.Second
+
+func isStaleConnEOF(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// doRequestWithStaleConnRetry guards against silent EOF on stale reused connections
+// (e.g. an upstream/proxy closing an idle HTTP/2 or keepalive socket right as a POST
+// arrives). When the initial attempt fails within 3s on a reused connection before any
+// response byte arrives and GetBody is available, it retries once on a fresh attempt.
+func doRequestWithStaleConnRetry(c *gin.Context, client *http.Client, req *http.Request, headerTimedOut *atomic.Bool) (*http.Response, error) {
+	var reusedConn atomic.Bool
+	var gotFirstByte atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			reusedConn.Store(info.Reused)
+		},
+		GotFirstResponseByte: func() {
+			gotFirstByte.Store(true)
+		},
+	}
+	attemptStart := time.Now()
+	tracedReq := req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	resp, err := client.Do(tracedReq)
+	if err == nil ||
+		!isStaleConnEOF(err) ||
+		!reusedConn.Load() ||
+		gotFirstByte.Load() ||
+		time.Since(attemptStart) >= staleConnRetryMaxElapsed ||
+		req.GetBody == nil ||
+		(headerTimedOut != nil && headerTimedOut.Load()) ||
+		req.Context().Err() != nil {
+		return resp, err
+	}
+
+	freshBody, bodyErr := req.GetBody()
+	if bodyErr != nil {
+		return nil, err
+	}
+	retryReq := req.Clone(req.Context())
+	retryReq.Body = freshBody
+	retryReq.GetBody = req.GetBody
+	retryReq.ContentLength = req.ContentLength
+	if c != nil {
+		logger.LogInfo(c, "do request hit stale reused-connection EOF, retrying once on fresh connection")
+	}
+	return client.Do(retryReq)
 }
 
 func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*http.Response, error) {

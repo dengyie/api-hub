@@ -48,6 +48,8 @@ type ChannelStats struct {
 	tripCount atomic.Int32
 	// quotaDegradeCount 豁免渠道触发 BreakerQuota 软降级的连续次数，用于递增窗口，一次成功后清零。
 	quotaDegradeCount atomic.Int32
+	// rateLimitDegradeCount 豁免渠道触发 BreakerRateLimit 软降级的连续次数，用于指数退避，一次成功后清零。
+	rateLimitDegradeCount atomic.Int32
 	// halfOpenProbes 半开状态已放行的探测数
 	halfOpenProbes atomic.Int32
 	// halfOpenSince 本轮半开的起始时刻（Unix 纳秒），0=未进入过半开。
@@ -650,6 +652,7 @@ func (h *RequestHandle) End(slow, failed bool) {
 		// 下次熔断重新从 1 倍基础冷却开始。
 		h.stats.tripCount.Store(0)
 		h.stats.quotaDegradeCount.Store(0)
+		h.stats.rateLimitDegradeCount.Store(0)
 		// 成功即救活：半开探测成功关闭熔断器；开熔断期间仍在途的请求成功
 		// 同样说明渠道已恢复（旧逻辑只认半开，会让递增退避的渠道在冷却期内
 		// 无人问津，只能靠时间自然过期）。
@@ -747,14 +750,47 @@ func (t *Tracker) DegradeChannelForQuota(channelID int, model string) time.Durat
 	return t.degrade(channelID, model, time.Duration(cooldown)*time.Duration(n)*time.Second)
 }
 
-// DegradeChannelForRateLimit 把 (渠道, 模型) 条目按限流短避让窗口软降级。
-// 429/频次限制对豁免渠道同样不该被无视：短窗口足够把紧随其后的请求引开。
+// DegradeChannelForRateLimit 把 (渠道, 模型) 条目按限流指数退避软降级。
+// 首次为 rate_limit_cooldown_seconds（默认 30s），窗口过期后若继续连续限流/并发冲突
+// 按 2x、4x… 指数递增并封顶于 cooldown_seconds（默认 300s），一次成功请求后归零复位；
+// 窗口内并发重复失败不重复递增，且软降级永不摘出可用池。
 func (t *Tracker) DegradeChannelForRateLimit(channelID int, model string) time.Duration {
-	cooldown := GetPolicy().Resolve(channelID).Breaker.RateLimitCooldownSeconds
-	if cooldown <= 0 {
-		cooldown = 30
+	if !Enabled() || channelID <= 0 {
+		return 0
 	}
-	return t.degrade(channelID, model, time.Duration(cooldown)*time.Second)
+	policy := GetPolicy().Resolve(channelID)
+	base := policy.Breaker.RateLimitCooldownSeconds
+	if base <= 0 {
+		base = 30
+	}
+	maxCooldown := policy.Breaker.CooldownSeconds
+	if maxCooldown <= 0 {
+		maxCooldown = 300
+	}
+	if maxCooldown < base {
+		maxCooldown = base
+	}
+	s := t.getBreaker(scopeKey(channelID, model))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	baseUntil := time.Now().Add(time.Duration(base) * time.Second).Unix()
+	if s.degradedUntil.Load() >= baseUntil {
+		return 0
+	}
+	n := s.rateLimitDegradeCount.Add(1)
+	mult := int64(1)
+	for i := int32(1); i < n && base*mult < maxCooldown; i++ {
+		if mult > maxCooldown/base {
+			mult = maxCooldown/base + 1
+			break
+		}
+		mult *= 2
+	}
+	cooldownSec := base * mult
+	if cooldownSec > maxCooldown {
+		cooldownSec = maxCooldown
+	}
+	return t.degrade(channelID, model, time.Duration(cooldownSec)*time.Second)
 }
 
 // degrade 只延长、不缩短已有的降级窗口：3 次慢触发的 10 分钟降级不能被

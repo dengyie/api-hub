@@ -312,3 +312,31 @@ func TestSubscriptionInvalidBranchDoesNotHijackSelfHealing(t *testing.T) {
 		"日额度耗尽不是订阅失效——到点自愈，摘了等于每天人工救一次")
 	assert.False(t, classifyAutoDisable(channelID, daily).Disable)
 }
+
+func TestAutoDisableExcludesContextWindowExceededAndRetryDeadline(t *testing.T) {
+	newCorroborationFixture(t, 3)
+	const channelID = 9303
+	defer loadbalancer.ResetCorroborationForChannel(channelID)
+
+	ctxErr := types.WithOpenAIError(types.OpenAIError{
+		Type:    "new_api_error",
+		Code:    "context_window_exceeded",
+		Message: "The input exceeds the model's context window: DeepSeek-V4.1-Flash: 164221 > 128000",
+	}, http.StatusBadRequest)
+	assert.False(t, classifyAutoDisable(channelID, ctxErr).Disable)
+	for i := 0; i < 4; i++ {
+		assert.False(t, ShouldDisableChannelCorroborated(channelID, "deepseek-v4-flash", ctxErr))
+	}
+
+	deadlineErr := types.NewErrorWithStatusCode(
+		&loadbalancer.RetryDeadlineError{ChannelID: channelID},
+		types.ErrorCodeRetryDeadlineExceeded,
+		http.StatusGatewayTimeout,
+		types.ErrOptionWithSkipRetry(),
+	)
+	assert.Equal(t, "loadbalancer: retry safety deadline exceeded", deadlineErr.Error())
+	assert.False(t, classifyAutoDisable(channelID, deadlineErr).Disable)
+	for i := 0; i < 4; i++ {
+		assert.False(t, ShouldDisableChannelCorroborated(channelID, "gpt-6-astra", deadlineErr))
+	}
+}

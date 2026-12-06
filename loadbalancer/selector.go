@@ -77,6 +77,24 @@ func IsEmptyStreamBudget(err error) bool {
 	return errors.As(err, &budgetErr)
 }
 
+// RetryDeadlineError 剩余时间不足以在客户端安全死线前安全完成下一次重试时主动触发 504 刹车。
+type RetryDeadlineError struct {
+	ChannelID int
+}
+
+func (e *RetryDeadlineError) Error() string {
+	return "loadbalancer: retry safety deadline exceeded"
+}
+
+// IsRetryDeadlineExceeded 判断是否为重试安全死线主动刹车错误（支持从 NewAPIError 中解包）。
+func IsRetryDeadlineExceeded(err error) bool {
+	if err == nil {
+		return false
+	}
+	var deadlineErr *RetryDeadlineError
+	return errors.As(err, &deadlineErr)
+}
+
 // StreamBrokenError 流中断错误：上游在流传输中途断开连接
 // （如 HTTP/2 INTERNAL_ERROR、connection reset），
 // 且客户端尚未收到任何有效内容。视同渠道失败，触发换渠道重试。

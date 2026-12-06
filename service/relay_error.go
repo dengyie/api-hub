@@ -163,9 +163,16 @@ func IsContextualReasoningHydration(c *gin.Context, err *types.NewAPIError) bool
 		loadbalancer.IsUpstreamRoutingError(err) ||
 		loadbalancer.IsResponsesAPINotSupportedError(err) ||
 		loadbalancer.IsUpstreamSessionTurnLimitError(err) ||
+		loadbalancer.IsUpstreamContextWindowExceededError(err) ||
 		loadbalancer.IsUpstreamRateLimitError(err) ||
 		strings.Contains(msg, "model is not supported") ||
-		strings.Contains(msg, "model not supported") {
+		strings.Contains(msg, "model not supported") ||
+		strings.Contains(msg, "请求参数或模型接口不受支持") ||
+		strings.Contains(msg, "模型接口不受支持") ||
+		strings.Contains(msg, "模型不受支持") ||
+		strings.Contains(msg, "接口不受支持") ||
+		strings.Contains(msg, "不支持该模型") ||
+		strings.Contains(msg, "不支持此模型") {
 		return false
 	}
 	return loadbalancer.IsUpstreamRelayError(err)
@@ -212,10 +219,12 @@ func EvaluateRelayFailure(c *gin.Context, err *types.NewAPIError, retryTimes int
 	decision.IsPreStreamNonTTFT = err.StatusCode != 400 &&
 		!loadbalancer.IsCurfewError(err) &&
 		!loadbalancer.IsUpstreamSessionTurnLimitError(err) &&
+		!loadbalancer.IsUpstreamContextWindowExceededError(err) &&
 		!loadbalancer.IsTTFTTimeout(err) &&
 		!isProxyDialErr(err) &&
 		!loadbalancer.IsEmptyStream(err) &&
 		!loadbalancer.IsEmptyStreamBudget(err) &&
+		!loadbalancer.IsRetryDeadlineExceeded(err) &&
 		!loadbalancer.IsStreamBroken(err) &&
 		!loadbalancer.IsUpstreamRateLimitError(err) &&
 		!types.IsClientAbortedError(err)
@@ -355,6 +364,9 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if loadbalancer.IsEmptyStreamBudget(err) {
 		return PolicyDecision{Action: "stop", Reason: "empty_stream_budget_exhausted", Source: "loadbalancer"}
 	}
+	if loadbalancer.IsRetryDeadlineExceeded(err) {
+		return PolicyDecision{Action: "stop", Reason: "retry_deadline_exceeded", Source: "loadbalancer"}
+	}
 	if types.IsSkipRetryError(err) {
 		return PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
 	}
@@ -387,6 +399,9 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	// 解除会话亲和后换其他渠道重试即可续接。
 	if loadbalancer.IsUpstreamSessionTurnLimitError(err) {
 		return PolicyDecision{Action: "retry", Reason: "session_turn_limit_exceeded", Source: "loadbalancer"}
+	}
+	if loadbalancer.IsUpstreamContextWindowExceededError(err) {
+		return PolicyDecision{Action: "retry", Reason: "context_window_exceeded", Source: "loadbalancer"}
 	}
 	// 以下三类必须**先于** alwaysSkipCodes / 状态码区间闸门判定（即位于
 	// 下方 IsAlwaysSkipRetryCode 那两道闸门之前）。

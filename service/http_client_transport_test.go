@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/relaykit/dto"
@@ -488,4 +489,28 @@ func TestNormalizeHTTPTransportPolicyClampsWithoutPanic(t *testing.T) {
 	assert.Equal(t, HTTPTransportPolicy{Protocol: dto.HTTPProtocolAuto, Shards: 1}, NormalizeHTTPTransportPolicy(dto.ChannelSettings{HTTPProtocol: "http3"}))
 	assert.Equal(t, HTTPTransportPolicy{Protocol: dto.HTTPProtocolAuto, Shards: 1}, NormalizeHTTPTransportPolicy(dto.ChannelSettings{HTTP2ConnectionShards: -3}))
 	assert.Equal(t, HTTPTransportPolicy{Protocol: dto.HTTPProtocolAuto, Shards: 8}, NormalizeHTTPTransportPolicy(dto.ChannelSettings{HTTP2ConnectionShards: 99}))
+}
+
+func TestHTTP2KeepAlivePingConfigAndHTTP1ClearsIt(t *testing.T) {
+	withRelayHTTPTransportSettings(t)
+
+	defaultTr := newRelayHTTPTransport()
+	require.NotNil(t, defaultTr.HTTP2)
+	assert.Equal(t, 30*time.Second, defaultTr.HTTP2.SendPingTimeout)
+	assert.Equal(t, 10*time.Second, defaultTr.HTTP2.PingTimeout)
+
+	shardedAuto, err := newHTTPClientFromPolicy(defaultHTTPTransportPolicy(), nil, nil)
+	require.NoError(t, err)
+	autoTr, ok := shardedAuto.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.NotNil(t, autoTr.HTTP2)
+	assert.Equal(t, 30*time.Second, autoTr.HTTP2.SendPingTimeout)
+	assert.Equal(t, 10*time.Second, autoTr.HTTP2.PingTimeout)
+
+	http1Client, err := newHTTPClientFromPolicy(HTTPTransportPolicy{Protocol: dto.HTTPProtocolHTTP1, Shards: 1}, nil, nil)
+	require.NoError(t, err)
+	http1Tr, ok := http1Client.Transport.(*http.Transport)
+	require.True(t, ok)
+	assert.False(t, http1Tr.ForceAttemptHTTP2)
+	assert.Nil(t, http1Tr.HTTP2, "HTTP/1 强制模式应清除 HTTP2 配置")
 }

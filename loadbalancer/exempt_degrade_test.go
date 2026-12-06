@@ -125,3 +125,46 @@ func TestDegradeChannelForQuotaEscalatesAndResetsOnSuccess(t *testing.T) {
 	tracker.Begin(channelID, modelName).End(false, false)
 	assert.Equal(t, 300*time.Second, tracker.DegradeChannelForQuota(channelID, modelName))
 }
+
+func TestDegradeChannelForRateLimitEscalatesAndResetsOnSuccess(t *testing.T) {
+	const channelID = 7815
+	p := exemptDegradeTestPolicy(channelID)
+	p.Channels[channelID] = ChannelPolicy{
+		BreakerExempt: true,
+		Breaker: BreakerPolicy{
+			RateLimitCooldownSeconds: 45,
+			CooldownSeconds:          300,
+		},
+	}
+	SetPolicy(p)
+	t.Cleanup(func() {
+		GlobalTracker().ResetChannelBreakers(channelID)
+		SetPolicy(&Policy{Enabled: false})
+	})
+
+	tracker := GlobalTracker()
+	const modelName = "gpt-6-astra"
+
+	assert.Equal(t, 45*time.Second, tracker.DegradeChannelForRateLimit(channelID, modelName))
+	assert.Equal(t, time.Duration(0), tracker.DegradeChannelForRateLimit(channelID, modelName), "同一限流降级窗口内并发失败不得重复递增")
+
+	s := tracker.getBreaker(scopeKey(channelID, modelName))
+	wantWindows := []time.Duration{
+		90 * time.Second,
+		180 * time.Second,
+		300 * time.Second, // 封顶 cooldown_seconds=300
+		300 * time.Second,
+	}
+	for _, want := range wantWindows {
+		s.degradedUntil.Store(time.Now().Add(-time.Second).Unix())
+		assert.Equal(t, want, tracker.DegradeChannelForRateLimit(channelID, modelName))
+	}
+
+	ok, reason := tracker.IsAvailable(channelID, modelName)
+	assert.True(t, ok, "软降级永不摘出可用池: %s", reason)
+
+	// 一次成功即清零计数
+	s.degradedUntil.Store(0)
+	tracker.Begin(channelID, modelName).End(false, false)
+	assert.Equal(t, 45*time.Second, tracker.DegradeChannelForRateLimit(channelID, modelName))
+}

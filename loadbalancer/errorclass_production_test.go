@@ -599,3 +599,24 @@ func TestModelOffCoarena_Issue401(t *testing.T) {
 	assert.False(t, IsUpstreamGatewayModelDisabled(newTextError("Invalid API key provided", http.StatusBadRequest)))
 	assert.False(t, IsUpstreamGatewayModelDisabled(newTextError("Please turn off reasoning mode", http.StatusBadRequest)))
 }
+
+// TestContextWindowExceeded_Issue90 钉住 #90 (cpa-mulink) 收到 128k 超上下文窗 400 时，
+// 允许换更大窗口渠道重试，但绝不能命中 IsUpstreamRelayError 误熔断主力渠道。
+func TestContextWindowExceeded_Issue90(t *testing.T) {
+	ch90Err := types.WithOpenAIError(types.OpenAIError{
+		Type:    "new_api_error",
+		Code:    "context_window_exceeded",
+		Message: "The input exceeds the model's context window: DeepSeek-V4.1-Flash: 164221 > 128000 (includes upstream context baseline)",
+	}, http.StatusBadRequest)
+	assert.True(t, IsUpstreamContextWindowExceededError(ch90Err))
+	assert.False(t, IsUpstreamRelayError(ch90Err), "#90 超上下文窗不得触发 IsUpstreamRelayError 熔断")
+	assert.False(t, IsUpstreamQuotaError(ch90Err))
+	assert.False(t, IsUpstreamModelUnavailableError(ch90Err))
+
+	// 状态码守卫：403/500 即使偶然携带相似文本也不应误判为 400 超窗
+	assert.False(t, IsUpstreamContextWindowExceededError(types.WithOpenAIError(types.OpenAIError{
+		Type:    "new_api_error",
+		Code:    "context_window_exceeded",
+		Message: "The input exceeds the model's context window",
+	}, http.StatusInternalServerError)))
+}

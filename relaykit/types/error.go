@@ -57,6 +57,8 @@ const (
 	// ErrorCodeEmptyStreamBudgetExhausted 流式请求在客户端仍未收到任何
 	// 内容字节时，换渠道重试的墙钟耗尽。终态 502，不计熔断硬失败。
 	ErrorCodeEmptyStreamBudgetExhausted ErrorCode = "empty_stream_budget_exhausted"
+	// ErrorCodeRetryDeadlineExceeded 重试链路剩余时间不足以在客户端安全死线前完成下一跳。
+	ErrorCodeRetryDeadlineExceeded ErrorCode = "retry_deadline_exceeded"
 
 	// channel error
 	ErrorCodeChannelNoAvailableKey        ErrorCode = "channel:no_available_key"

@@ -72,6 +72,7 @@ func zeroByteRetryable(err *types.NewAPIError) bool {
 		return false
 	}
 	if loadbalancer.IsEmptyStream(err) || loadbalancer.IsEmptyStreamBudget(err) ||
+		loadbalancer.IsRetryDeadlineExceeded(err) ||
 		loadbalancer.IsStreamBroken(err) || loadbalancer.IsTTFTTimeout(err) {
 		return true
 	}
@@ -348,7 +349,11 @@ func executeRelayAttempt(
 		// 不清亲和性的话，下一次尝试（以及下一次请求）仍会选回同一条渠道，
 		// 自愈只对本次重试有效，下一次请求立刻复现。
 		service.ClearCurrentChannelAffinityCache(c)
-		logger.LogWarn(c, fmt.Sprintf("渠道 #%d [%s] 上游推理水合失败 (Encrypted content cannot be decrypted)，已标记后续重试自动清洗加密项并自愈", channel.Id, relayInfo.OriginModelName))
+		if loadbalancer.IsUpstreamSessionTurnLimitError(newAPIError) {
+			logger.LogInfo(c, fmt.Sprintf("渠道 #%d [%s] 触发单渠道会话轮数上限，已解除会话亲和绑定并标记后续重试自动清洗加密项以跨渠道续接", channel.Id, relayInfo.OriginModelName))
+		} else {
+			logger.LogWarn(c, fmt.Sprintf("渠道 #%d [%s] 上游推理水合失败 (Encrypted content cannot be decrypted)，已标记后续重试自动清洗加密项并自愈", channel.Id, relayInfo.OriginModelName))
+		}
 	} else if failureEval.ClearChannelAffinity {
 		service.ClearCurrentChannelAffinityCache(c)
 		logger.LogInfo(c, fmt.Sprintf("渠道 #%d [%s] 触发单渠道会话轮数上限，已解除会话亲和绑定并换渠道重试", channel.Id, relayInfo.OriginModelName))
@@ -370,8 +375,8 @@ func executeRelayAttempt(
 	// 则下一次尝试注定无法在客户端断开前完成，应在此时主动刹车并返回 504，避免客户端掐线报 EPIPE。
 	if !safetyCeiling.IsZero() && time.Now().Add(loadbalancer.MinRetryWindow).After(safetyCeiling) {
 		newAPIError = types.NewErrorWithStatusCode(
-			&loadbalancer.EmptyStreamBudgetError{ChannelID: channel.Id},
-			types.ErrorCodeEmptyStreamBudgetExhausted,
+			&loadbalancer.RetryDeadlineError{ChannelID: channel.Id},
+			types.ErrorCodeRetryDeadlineExceeded,
 			http.StatusGatewayTimeout,
 			types.ErrOptionWithSkipRetry(),
 		)

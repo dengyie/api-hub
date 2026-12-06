@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -997,5 +998,148 @@ func TestDetectProxyDialFailure(t *testing.T) {
 		proxyHost, ok := detectProxyDialFailure("", rawErr)
 		assert.False(t, ok)
 		assert.Empty(t, proxyHost)
+	})
+}
+
+func TestDoRequestWithStaleConnRetry(t *testing.T) {
+	t.Run("retries once on reused connection instant EOF when GetBody is set", func(t *testing.T) {
+		var attempts atomic.Int32
+		var firstConnAddr atomic.Value
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer ln.Close()
+
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := attempts.Add(1)
+				if n == 1 {
+					// 预热一条可复用的 keepalive 连接
+					firstConnAddr.Store(r.RemoteAddr)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("warmup"))
+					return
+				}
+				if n == 2 && r.RemoteAddr == firstConnAddr.Load() {
+					// 模拟闲置复用连接在收到 POST 时对端静默关闭触发 io.EOF
+					hj, ok := w.(http.Hijacker)
+					if ok {
+						conn, _, err := hj.Hijack()
+						if err == nil {
+							_ = conn.Close()
+							return
+						}
+					}
+				}
+				bodyBytes, _ := io.ReadAll(r.Body)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(bodyBytes)
+			}),
+		}
+		go func() { _ = srv.Serve(ln) }()
+		defer srv.Close()
+
+		client := &http.Client{
+			Transport: &http.Transport{
+				MaxIdleConnsPerHost: 4,
+			},
+		}
+		url := "http://" + ln.Addr().String() + "/v1/responses"
+
+		// 第 1 次预热建连并回池
+		warmResp, err := client.Post(url, "application/json", strings.NewReader("warm"))
+		require.NoError(t, err)
+		_, _ = io.ReadAll(warmResp.Body)
+		_ = warmResp.Body.Close()
+
+		// 第 2 次复用连接撞 EOF，内部应自动在新连接上重试一次并成功
+		req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(`{"model":"gpt-6-astra"}`))
+		require.NoError(t, err)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		var timedOut atomic.Bool
+		resp, err := doRequestWithStaleConnRetry(c, client, req, &timedOut)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		gotBody, _ := io.ReadAll(resp.Body)
+		assert.Equal(t, `{"model":"gpt-6-astra"}`, string(gotBody))
+		assert.Equal(t, int32(3), attempts.Load())
+	})
+
+	t.Run("does not retry when connection is not reused", func(t *testing.T) {
+		var attempts atomic.Int32
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer ln.Close()
+
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				attempts.Add(1)
+				_ = conn.Close()
+			}
+		}()
+
+		client := &http.Client{
+			Transport: &http.Transport{DisableKeepAlives: true},
+		}
+		req, err := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/v1/responses", strings.NewReader("hi"))
+		require.NoError(t, err)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		var timedOut atomic.Bool
+		_, err = doRequestWithStaleConnRetry(c, client, req, &timedOut)
+		require.Error(t, err)
+		assert.Equal(t, int32(1), attempts.Load(), "新建连接断连绝不透明重试")
+	})
+
+	t.Run("does not retry when GetBody is nil", func(t *testing.T) {
+		var attempts atomic.Int32
+		var firstConnAddr atomic.Value
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer ln.Close()
+
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := attempts.Add(1)
+				if n == 1 {
+					firstConnAddr.Store(r.RemoteAddr)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("warmup"))
+					return
+				}
+				hj, ok := w.(http.Hijacker)
+				if ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(http.StatusOK)
+			}),
+		}
+		go func() { _ = srv.Serve(ln) }()
+		defer srv.Close()
+
+		client := &http.Client{
+			Transport: &http.Transport{MaxIdleConnsPerHost: 4},
+		}
+		url := "http://" + ln.Addr().String() + "/v1/responses"
+		warmResp, err := client.Post(url, "application/json", strings.NewReader("warm"))
+		require.NoError(t, err)
+		_, _ = io.ReadAll(warmResp.Body)
+		_ = warmResp.Body.Close()
+
+		req, err := http.NewRequest(http.MethodPost, url, io.NopCloser(strings.NewReader("stream")))
+		require.NoError(t, err)
+		req.GetBody = nil
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		var timedOut atomic.Bool
+		_, err = doRequestWithStaleConnRetry(c, client, req, &timedOut)
+		require.Error(t, err)
+		assert.Equal(t, int32(2), attempts.Load(), "不可重放请求体不得重试")
 	})
 }

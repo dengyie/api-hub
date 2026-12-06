@@ -124,3 +124,21 @@ func TestPolicyAttemptFirstTokenDeadline(t *testing.T) {
 	// 未启用智能负载（无 TTFT）：不设首字截止。
 	assert.True(t, (&Policy{}).AttemptFirstTokenDeadline(1, reqStart, reqStart, true).IsZero())
 }
+
+func TestPolicyResolveSelfHealingQuotaCooldownSeconds(t *testing.T) {
+	policy := Policy{
+		Enabled: true,
+		Default: ChannelPolicy{
+			MaxInflight:                     3,
+			SelfHealingQuotaCooldownSeconds: 600,
+		},
+		Channels: map[int]ChannelPolicy{
+			394: {SelfHealingQuotaCooldownSeconds: 1800},
+			400: {MaxInflight: 5},
+		},
+	}
+
+	assert.Equal(t, int64(1800), policy.Resolve(394).SelfHealingQuotaCooldownSeconds, "渠道显式配置的周期额度冷却必须保留")
+	assert.Equal(t, int64(600), policy.Resolve(400).SelfHealingQuotaCooldownSeconds, "未单独配置的渠道应继承 default")
+	assert.Equal(t, int64(600), policy.Resolve(999).SelfHealingQuotaCooldownSeconds, "未列入 channels map 的渠道应继承 default")
+}

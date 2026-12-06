@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/logger"
@@ -106,6 +107,7 @@ func applyHTTP1Force(transport *http.Transport) {
 		return
 	}
 	transport.ForceAttemptHTTP2 = false
+	transport.HTTP2 = nil
 	transport.DisableKeepAlives = false
 	transport.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
 	if transport.TLSClientConfig != nil {
@@ -124,5 +126,11 @@ func applyHTTPTransportPolicy(transport *http.Transport, policy HTTPTransportPol
 		return
 	}
 	transport.ForceAttemptHTTP2 = true
+	if transport.HTTP2 == nil {
+		transport.HTTP2 = &http.HTTP2Config{
+			SendPingTimeout: 30 * time.Second,
+			PingTimeout:     10 * time.Second,
+		}
+	}
 	transport.DisableKeepAlives = false
 }

@@ -115,6 +115,10 @@ func newRelayHTTPTransport() *http.Transport {
 		transport.ResponseHeaderTimeout = time.Duration(seconds) * time.Second
 	}
 	transport.ForceAttemptHTTP2 = true
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: 30 * time.Second,
+		PingTimeout:     10 * time.Second,
+	}
 	if common.TLSInsecureSkipVerify {
 		transport.TLSClientConfig = common.InsecureTLSConfig.Clone()
 	}
