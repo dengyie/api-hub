@@ -110,6 +110,11 @@ func executeRelayAttempt(
 
 	channel, channelErr := getChannel(c, relayInfo, retryParam)
 	if channelErr != nil {
+		if channelErr.GetErrorCode() == types.ErrorCodeNoAvailableChannel &&
+			loadbalancer.IsUpstreamContextWindowExceededError(relayInfo.LastError) {
+			logger.LogInfo(c, "无更大上下文窗口的候选渠道可重试，保留原始上下文超限错误")
+			return relayAttemptOutcome{Success: false, WillRetry: false, Err: relayInfo.LastError}
+		}
 		logger.LogError(c, channelErr.Error())
 		// 选不出下一个渠道时，回给客户端的必须是「无可用渠道」本身，不能是
 		// 上一轮那条渠道的内部错误。

@@ -305,7 +305,10 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		// 分支同源，记一条 MODEL_EXHAUSTED 聚合证据。全部渠道在首轮之后才被
 		// 熔断/打满的场景，此前在这里是安静的——「模型对外已不可用」没有任何
 		// 可 grep 的信号，夜间全池挂掉只能等客户端报障。
-		loadbalancer.RecordModelExhausted(info.OriginModelName, fmt.Sprintf("retry group=%s", displayGroup))
+		// 超上下文窗失败重选无更大窗口候选渠道时，模型池本身并未耗尽，不记假告警。
+		if !loadbalancer.IsUpstreamContextWindowExceededError(info.LastError) {
+			loadbalancer.RecordModelExhausted(info.OriginModelName, fmt.Sprintf("retry group=%s", displayGroup))
+		}
 		return nil, types.NewErrorWithStatusCode(
 			fmt.Errorf("分组 %s 下模型 %s 的可用渠道不存在（retry）", displayGroup, info.OriginModelName),
 			types.ErrorCodeNoAvailableChannel,
