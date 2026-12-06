@@ -120,21 +120,14 @@ func Record(sample Sample) {
 	actual, _ := hotBuckets.LoadOrStore(key, &atomicBucket{})
 	actual.(*atomicBucket).add(sample)
 	// Capture the Redis handle on the calling goroutine instead of letting the
-	// worker look it up. common.RedisEnabled and common.RDB are package globals
-	// that production writes once during startup, but the worker runs later and
-	// asynchronously, so reading them there is a data race against anything
-	// that reassigns them -- which is exactly what the tests do when they swap
-	// in an isolated database. Deciding here is also the correct semantics: the
-	// question is whether this sample should be mirrored to Redis, and that is a
-	// property of the moment it was recorded, not of whenever the pool gets
-	// round to running it.
-	rdb := common.RDB
-	if !common.RedisEnabled {
-		rdb = nil
+	// worker look it up. Skip spawning a pool task altogether when Redis is
+	// disabled so non-Redis deployments do not queue no-op closures per request.
+	if common.RedisEnabled && common.RDB != nil {
+		rdb := common.RDB
+		gopool.Go(func() {
+			recordRedis(rdb, key, sample)
+		})
 	}
-	gopool.Go(func() {
-		recordRedis(rdb, key, sample)
-	})
 }
 
 // queryWindow covers the current partial hour plus the preceding complete

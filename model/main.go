@@ -1,6 +1,7 @@
 package model
 
 import (
+	"database/sql"
 	"fmt"
 	"log"
 	"net/url"
@@ -205,6 +206,32 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 	return db, common.DatabaseTypeSQLite, err
 }
 
+func configureSQLPool(sqlDB *sql.DB, dbType common.DatabaseType) {
+	if sqlDB == nil {
+		return
+	}
+	if dbType == common.DatabaseTypeSQLite {
+		// SQLite is single-writer with an in-process page cache per connection.
+		// Keep a compact pool and do not tear down live connections every 60s,
+		// otherwise page caches and prepared statement caches are discarded.
+		maxIdle := common.GetEnvOrDefault("SQL_MAX_IDLE_CONNS", 4)
+		maxOpen := common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 16)
+		maxLifetime := common.GetEnvOrDefault("SQL_MAX_LIFETIME", 0)
+		maxIdleTime := common.GetEnvOrDefault("SQL_MAX_IDLE_TIME", 300)
+		if maxOpen > 0 && maxIdle > maxOpen {
+			maxIdle = maxOpen
+		}
+		sqlDB.SetMaxIdleConns(maxIdle)
+		sqlDB.SetMaxOpenConns(maxOpen)
+		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(maxLifetime))
+		sqlDB.SetConnMaxIdleTime(time.Second * time.Duration(maxIdleTime))
+		return
+	}
+	sqlDB.SetMaxIdleConns(common.GetEnvOrDefault("SQL_MAX_IDLE_CONNS", 100))
+	sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
+	sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
+}
+
 func InitDB() (err error) {
 	db, dbType, err := chooseDB("SQL_DSN", false)
 	if err == nil {
@@ -229,9 +256,7 @@ func InitDB() (err error) {
 		if err != nil {
 			return err
 		}
-		sqlDB.SetMaxIdleConns(common.GetEnvOrDefault("SQL_MAX_IDLE_CONNS", 100))
-		sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
-		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
+		configureSQLPool(sqlDB, dbType)
 
 		if !common.IsMasterNode {
 			// Only the master node migrates. A node that cannot read the deadline
@@ -279,9 +304,7 @@ func InitLogDB() (err error) {
 		if err != nil {
 			return err
 		}
-		sqlDB.SetMaxIdleConns(common.GetEnvOrDefault("SQL_MAX_IDLE_CONNS", 100))
-		sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
-		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
+		configureSQLPool(sqlDB, dbType)
 
 		if !common.IsMasterNode {
 			return nil

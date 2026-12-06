@@ -1,6 +1,7 @@
 package model
 
 import (
+	"fmt"
 	"maps"
 	"strconv"
 	"strings"
@@ -196,36 +197,101 @@ func InitOptionMap() {
 	loadOptionsFromDatabase()
 }
 
+// lastSyncedOptions tracks the previous full database option snapshot so
+// periodic SyncOptions ticks skip redundant map writes, JSON unmarshaling, and
+// snapshot rebuilds when no row has changed. Guarded by requestPolicyOptionMutex.
+var lastSyncedOptions map[string]string
+
 func loadOptionsFromDatabase() {
+	syncOptionsFromDatabase(true)
+}
+
+func syncOptionsFromDatabase(force bool) int {
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
-	defer func() {
-		if err := refreshRequestPolicySnapshot(); err != nil {
-			common.SysError("invalid request policy: " + err.Error())
-		}
-	}()
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
-	options, _ := AllOption()
+
+	options, err := AllOption()
+	if err != nil {
+		common.SysError("failed to load options from database: " + err.Error())
+		return 0
+	}
+
+	current := make(map[string]string, len(options))
 	passkeyOptions := make(map[string]string)
 	for _, option := range options {
+		current[option.Key] = option.Value
 		if IsPasskeyDomainOption(option.Key) {
 			passkeyOptions[option.Key] = option.Value
+		}
+	}
+
+	if !force && lastSyncedOptions != nil && maps.Equal(current, lastSyncedOptions) {
+		return 0
+	}
+
+	changedCount := 0
+	passkeyChanged := force || lastSyncedOptions == nil
+	policyChanged := force || lastSyncedOptions == nil
+
+	for _, option := range options {
+		changed := force || lastSyncedOptions == nil
+		if !changed {
+			prev, ok := lastSyncedOptions[option.Key]
+			changed = !ok || prev != option.Value
+		}
+		if !changed {
 			continue
 		}
-		err := updateOptionMap(option.Key, option.Value)
-		if err != nil {
+		changedCount++
+		if IsPasskeyDomainOption(option.Key) {
+			passkeyChanged = true
+			continue
+		}
+		if IsRequestPolicyOption(option.Key) {
+			policyChanged = true
+		}
+		if err := updateOptionMap(option.Key, option.Value); err != nil {
 			common.SysLog("failed to update option map: " + err.Error())
 		}
 	}
-	applyPasskeyDomainOptions(passkeyOptions)
+
+	if !force && lastSyncedOptions != nil {
+		for oldKey := range lastSyncedOptions {
+			if _, ok := current[oldKey]; ok {
+				continue
+			}
+			changedCount++
+			if IsPasskeyDomainOption(oldKey) {
+				passkeyChanged = true
+			}
+			if IsRequestPolicyOption(oldKey) {
+				policyChanged = true
+			}
+		}
+	}
+
+	if passkeyChanged {
+		applyPasskeyDomainOptions(passkeyOptions)
+	}
+	if policyChanged {
+		if err := refreshRequestPolicySnapshot(); err != nil {
+			common.SysError("invalid request policy: " + err.Error())
+		}
+	}
+
+	lastSyncedOptions = current
+	if !force && changedCount > 0 {
+		common.SysLog(fmt.Sprintf("syncing options from database: applied %d changed option(s)", changedCount))
+	}
+	return changedCount
 }
 
 func SyncOptions(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
-		common.SysLog("syncing options from database")
-		loadOptionsFromDatabase()
+		syncOptionsFromDatabase(false)
 	}
 }
 

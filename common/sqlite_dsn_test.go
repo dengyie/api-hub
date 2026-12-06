@@ -27,7 +27,7 @@ func TestBuildSQLiteDSNAppendsConcurrencyParams(t *testing.T) {
 	if !strings.HasPrefix(dsn, "/data/new-api/data/new-api.db?") {
 		t.Fatalf("DSN must keep the operator's path as its base, got %q", dsn)
 	}
-	for _, want := range []string{"busy_timeout", "journal_mode(WAL)", "_txlock=immediate"} {
+	for _, want := range []string{"busy_timeout", "journal_mode(WAL)", "synchronous(NORMAL)", "temp_store(MEMORY)", "cache_size(-16000)", "_txlock=immediate"} {
 		if !strings.Contains(dsn, want) {
 			t.Errorf("DSN %q is missing %q; a bare SQLITE_PATH must not drop the concurrency pragmas", dsn, want)
 		}
@@ -79,6 +79,27 @@ func TestBuildSQLiteDSNEnsuresTxlockWhenOnlyPragmasGiven(t *testing.T) {
 	}
 	if got := strings.Count(dsn, "busy_timeout"); got != 1 {
 		t.Errorf("busy_timeout appears %d times in %q; want exactly 1", got, dsn)
+	}
+}
+
+func TestBuildSQLiteDSNDoesNotOverrideOperatorPerfPragmas(t *testing.T) {
+	dsn := BuildSQLiteDSN("/tmp/x.db?_pragma=synchronous(FULL)&_pragma=temp_store(FILE)&_pragma=cache_size(-4000)")
+	for _, want := range []string{
+		"_pragma=synchronous(FULL)",
+		"_pragma=temp_store(FILE)",
+		"_pragma=cache_size(-4000)",
+		"_pragma=busy_timeout(30000)",
+		"_pragma=journal_mode(WAL)",
+		"_txlock=immediate",
+	} {
+		if !strings.Contains(dsn, want) {
+			t.Errorf("DSN %q is missing %q", dsn, want)
+		}
+	}
+	for _, dupCheck := range []string{"synchronous", "temp_store", "cache_size"} {
+		if got := strings.Count(dsn, dupCheck); got != 1 {
+			t.Errorf("%s appears %d times in %q; want exactly 1", dupCheck, got, dsn)
+		}
 	}
 }
 
@@ -138,5 +159,29 @@ func TestBuildSQLiteDSNPragmasTakeEffect(t *testing.T) {
 	}
 	if !strings.EqualFold(journalMode, "wal") {
 		t.Errorf("effective journal_mode = %q, want wal", journalMode)
+	}
+
+	var synchronous int
+	if err := conn.QueryRowContext(context.Background(), "PRAGMA synchronous").Scan(&synchronous); err != nil {
+		t.Fatalf("query synchronous: %v", err)
+	}
+	if synchronous != 1 {
+		t.Errorf("effective synchronous = %d, want 1 (NORMAL)", synchronous)
+	}
+
+	var tempStore int
+	if err := conn.QueryRowContext(context.Background(), "PRAGMA temp_store").Scan(&tempStore); err != nil {
+		t.Fatalf("query temp_store: %v", err)
+	}
+	if tempStore != 2 {
+		t.Errorf("effective temp_store = %d, want 2 (MEMORY)", tempStore)
+	}
+
+	var cacheSize int
+	if err := conn.QueryRowContext(context.Background(), "PRAGMA cache_size").Scan(&cacheSize); err != nil {
+		t.Fatalf("query cache_size: %v", err)
+	}
+	if cacheSize != -16000 {
+		t.Errorf("effective cache_size = %d, want -16000", cacheSize)
 	}
 }

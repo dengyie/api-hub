@@ -1,7 +1,9 @@
 package model
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -12,13 +14,13 @@ import (
 // QuotaData 柱状图数据
 type QuotaData struct {
 	Id        int    `json:"id"`
-	UserID    int    `json:"user_id" gorm:"index"`
+	UserID    int    `json:"user_id" gorm:"index;index:idx_qdt_user_created_bucket,priority:1"`
 	Username  string `json:"username" gorm:"index:idx_qdt_model_user_name,priority:2;size:64;default:''"`
-	ModelName string `json:"model_name" gorm:"index:idx_qdt_model_user_name,priority:1;size:64;default:''"`
-	CreatedAt int64  `json:"created_at" gorm:"bigint;index:idx_qdt_created_at,priority:2"`
+	ModelName string `json:"model_name" gorm:"index:idx_qdt_model_user_name,priority:1;index:idx_qdt_user_created_bucket,priority:3;size:64;default:''"`
+	CreatedAt int64  `json:"created_at" gorm:"bigint;index:idx_qdt_created_at,priority:2;index:idx_qdt_user_created_bucket,priority:2"`
 	UseGroup  string `json:"use_group" gorm:"index;size:64;default:''"`
-	TokenID   int    `json:"token_id" gorm:"index;default:0"`
-	ChannelID int    `json:"channel_id" gorm:"index;default:0"`
+	TokenID   int    `json:"token_id" gorm:"index;index:idx_qdt_user_created_bucket,priority:5;default:0"`
+	ChannelID int    `json:"channel_id" gorm:"index;index:idx_qdt_user_created_bucket,priority:4;default:0"`
 	NodeName  string `json:"node_name" gorm:"index;size:64;default:''"`
 	TokenUsed int    `json:"token_used" gorm:"default:0"`
 	Count     int    `json:"count" gorm:"default:0"`
@@ -50,6 +52,7 @@ func UpdateQuotaData() {
 
 var CacheQuotaData = make(map[string]*QuotaData)
 var CacheQuotaDataLock = sync.Mutex{}
+var saveQuotaDataFlushLock = sync.Mutex{}
 
 func logQuotaDataCache(quotaData *QuotaData) {
 	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
@@ -98,44 +101,90 @@ func LogQuotaData(params QuotaDataLogParams) {
 }
 
 func SaveQuotaDataCache() {
-	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	size := len(CacheQuotaData)
-	// 如果缓存中有数据，就保存到数据库中
-	// 1. 先查询数据库中是否有数据
-	// 2. 如果有数据，就更新数据
-	// 3. 如果没有数据，就插入数据
-	for _, quotaData := range CacheQuotaData {
-		quotaDataDB := &QuotaData{}
-		DB.Table("quota_data").
-			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-			First(quotaDataDB)
-		if quotaDataDB.Id > 0 {
-			//quotaDataDB.Count += quotaData.Count
-			//quotaDataDB.Quota += quotaData.Quota
-			//DB.Table("quota_data").Save(quotaDataDB)
-			increaseQuotaData(quotaData)
-		} else {
-			DB.Table("quota_data").Create(quotaData)
-		}
-	}
-	CacheQuotaData = make(map[string]*QuotaData)
-	common.SysLog(fmt.Sprintf("保存数据看板数据成功，共保存%d条数据", size))
-}
+	saveQuotaDataFlushLock.Lock()
+	defer saveQuotaDataFlushLock.Unlock()
 
-func increaseQuotaData(quotaData *QuotaData) {
-	err := DB.Table("quota_data").
-		Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-		Updates(map[string]any{
-			"count":      gorm.Expr("count + ?", quotaData.Count),
-			"quota":      gorm.Expr("quota + ?", quotaData.Quota),
-			"token_used": gorm.Expr("token_used + ?", quotaData.TokenUsed),
-		}).Error
-	if err != nil {
-		common.SysLog(fmt.Sprintf("increaseQuotaData error: %s", err))
+	CacheQuotaDataLock.Lock()
+	size := len(CacheQuotaData)
+	if size == 0 {
+		CacheQuotaDataLock.Unlock()
+		return
 	}
+	pending := CacheQuotaData
+	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+
+	keys := make([]string, 0, len(pending))
+	for k := range pending {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		for _, k := range keys {
+			quotaData := pending[k]
+			if quotaData == nil {
+				continue
+			}
+			quotaData.Id = 0
+			whereClause := "user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?"
+			whereArgs := []any{
+				quotaData.UserID,
+				quotaData.Username,
+				quotaData.ModelName,
+				quotaData.CreatedAt,
+				quotaData.UseGroup,
+				quotaData.TokenID,
+				quotaData.ChannelID,
+				quotaData.NodeName,
+			}
+			if quotaData.Count != 0 || quotaData.Quota != 0 || quotaData.TokenUsed != 0 {
+				res := tx.Table("quota_data").
+					Where(whereClause, whereArgs...).
+					Updates(map[string]any{
+						"count":      gorm.Expr("count + ?", quotaData.Count),
+						"quota":      gorm.Expr("quota + ?", quotaData.Quota),
+						"token_used": gorm.Expr("token_used + ?", quotaData.TokenUsed),
+					})
+				if res.Error != nil {
+					return res.Error
+				}
+				if res.RowsAffected == 0 {
+					if err := tx.Table("quota_data").Create(quotaData).Error; err != nil {
+						return err
+					}
+				}
+				continue
+			}
+
+			var existing QuotaData
+			err := tx.Table("quota_data").Select("id").Where(whereClause, whereArgs...).First(&existing).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				if err := tx.Table("quota_data").Create(quotaData).Error; err != nil {
+					return err
+				}
+			} else if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		common.SysError(fmt.Sprintf("save quota data cache error: %s", err))
+		CacheQuotaDataLock.Lock()
+		for _, k := range keys {
+			quotaData := pending[k]
+			if quotaData == nil {
+				continue
+			}
+			// A prior Create inside the rolled-back transaction may have assigned Id.
+			quotaData.Id = 0
+			logQuotaDataCache(quotaData)
+		}
+		CacheQuotaDataLock.Unlock()
+		return
+	}
+	common.SysLog(fmt.Sprintf("保存数据看板数据成功，共保存%d条数据", size))
 }
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {

@@ -66,6 +66,17 @@ func UsingLogDatabase(databaseType DatabaseType) bool {
 //     front, so writers serialize through the busy timeout instead of dying on
 //     a stale snapshot. Autocommit SELECTs stay concurrent because WAL keeps
 //     readers unlocked.
+//
+//  3. WAL performance pragmas (`synchronous(NORMAL)`, `temp_store(MEMORY)`,
+//     `cache_size(-16000)`) keep durability intact while removing heavy per-commit
+//     bottlenecks:
+//     - Under `journal_mode=WAL`, SQLite guarantees `synchronous=NORMAL` is safe
+//       against database corruption on power loss/crash, while avoiding an
+//       expensive `fsync()` on every single WAL transaction commit.
+//     - `temp_store=MEMORY` keeps temporary sorting/GROUP BY B-trees in RAM
+//       instead of spilling to temp files on disk.
+//     - `cache_size=-16000` allocates a 16 MiB page cache per connection
+//       (instead of the ~2 MiB default) so hot B-tree index pages stay resident.
 var SQLitePath = "one-api.db?" + SQLiteConcurrencyParams
 
 // SQLiteConcurrencyParams carries the query parameters described above and
@@ -74,9 +85,9 @@ var SQLitePath = "one-api.db?" + SQLiteConcurrencyParams
 // is reassigned at runtime -- tests point it at a temporary database -- and
 // anything derived from it at the point of use silently loses the pragmas the
 // second time it is read.
-const SQLiteConcurrencyParams = "_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_txlock=immediate"
+const SQLiteConcurrencyParams = "_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_txlock=immediate"
 
-// BuildSQLiteDSN 给一个 SQLite 文件路径补齐并发参数。
+// BuildSQLiteDSN 给一个 SQLite 文件路径补齐并发与性能参数。
 //
 // 存在的理由是一个真实的生产事故：SQLITE_PATH 环境变量原本是**整串替换**
 // SQLitePath 的（`SQLitePath = os.Getenv("SQLITE_PATH")`），而 SQLitePath 自带
@@ -133,6 +144,15 @@ func BuildSQLiteDSN(path string) string {
 	}
 	if !hasPragma(values, "journal_mode") {
 		missing = append(missing, "_pragma=journal_mode(WAL)")
+	}
+	if !hasPragma(values, "synchronous") {
+		missing = append(missing, "_pragma=synchronous(NORMAL)")
+	}
+	if !hasPragma(values, "temp_store") {
+		missing = append(missing, "_pragma=temp_store(MEMORY)")
+	}
+	if !hasPragma(values, "cache_size") {
+		missing = append(missing, "_pragma=cache_size(-16000)")
 	}
 	if values.Get("_txlock") == "" {
 		missing = append(missing, "_txlock=immediate")

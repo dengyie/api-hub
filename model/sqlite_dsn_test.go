@@ -1,6 +1,7 @@
 package model
 
 import (
+	"database/sql"
 	"testing"
 
 	"github.com/dengyie/apihub/common"
@@ -22,11 +23,14 @@ import (
 // with no busy handler while production ran on WAL.
 //
 // So assert on the connection, not on the string.
-func sqlitePragmas(t *testing.T, db *gorm.DB) (busyTimeout int, journalMode string) {
+func sqlitePragmas(t *testing.T, db *gorm.DB) (busyTimeout int, journalMode string, synchronous int, tempStore int, cacheSize int) {
 	t.Helper()
 	require.NoError(t, db.Raw("PRAGMA busy_timeout").Scan(&busyTimeout).Error)
 	require.NoError(t, db.Raw("PRAGMA journal_mode").Scan(&journalMode).Error)
-	return busyTimeout, journalMode
+	require.NoError(t, db.Raw("PRAGMA synchronous").Scan(&synchronous).Error)
+	require.NoError(t, db.Raw("PRAGMA temp_store").Scan(&tempStore).Error)
+	require.NoError(t, db.Raw("PRAGMA cache_size").Scan(&cacheSize).Error)
+	return busyTimeout, journalMode, synchronous, tempStore, cacheSize
 }
 
 func TestSQLitePathCarriesConcurrencyParams(t *testing.T) {
@@ -34,6 +38,12 @@ func TestSQLitePathCarriesConcurrencyParams(t *testing.T) {
 		"the production DSN must carry busy_timeout, or writers die on SQLITE_BUSY with no retry")
 	assert.Contains(t, common.SQLitePath, "journal_mode(WAL)",
 		"the production DSN must request WAL, or readers block writers")
+	assert.Contains(t, common.SQLitePath, "synchronous(NORMAL)",
+		"the production DSN must request synchronous(NORMAL) in WAL mode to avoid per-commit fsync stalls")
+	assert.Contains(t, common.SQLitePath, "temp_store(MEMORY)",
+		"the production DSN must keep temp tables/sorts in RAM")
+	assert.Contains(t, common.SQLitePath, "cache_size(-16000)",
+		"the production DSN must size per-connection page cache at 16 MiB")
 	assert.Contains(t, common.SQLitePath, "_txlock=immediate",
 		"the production DSN must take the write lock up front, or a deferred transaction can fail with SQLITE_BUSY_SNAPSHOT, which no busy timeout covers")
 }
@@ -41,10 +51,16 @@ func TestSQLitePathCarriesConcurrencyParams(t *testing.T) {
 func TestSQLiteParamsSurviveTheDriver(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/direct.db?"+common.SQLiteConcurrencyParams), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 
-	busyTimeout, journalMode := sqlitePragmas(t, db)
+	busyTimeout, journalMode, synchronous, tempStore, cacheSize := sqlitePragmas(t, db)
 	assert.Equal(t, 30000, busyTimeout, "busy_timeout from the DSN did not reach the connection")
 	assert.Equal(t, "wal", journalMode, "journal_mode from the DSN did not reach the connection")
+	assert.Equal(t, 1, synchronous, "synchronous(NORMAL) from the DSN did not reach the connection")
+	assert.Equal(t, 2, tempStore, "temp_store(MEMORY) from the DSN did not reach the connection")
+	assert.Equal(t, -16000, cacheSize, "cache_size(-16000) from the DSN did not reach the connection")
 }
 
 // chooseDB is the single funnel every SQLite connection in this program passes
@@ -59,13 +75,19 @@ func TestChooseDBPreservesSQLiteConcurrencyParams(t *testing.T) {
 
 	db, dbType, err := chooseDB("SQL_DSN", false)
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	assert.Equal(t, common.DatabaseTypeSQLite, dbType)
 
-	busyTimeout, journalMode := sqlitePragmas(t, db)
+	busyTimeout, journalMode, synchronous, tempStore, cacheSize := sqlitePragmas(t, db)
 	assert.Equal(t, 30000, busyTimeout,
 		"a database reopened through chooseDB lost busy_timeout; it is running on SQLite's 5s default")
 	assert.Equal(t, "wal", journalMode,
 		"a database reopened through chooseDB lost WAL; it is running on the rollback journal")
+	assert.Equal(t, 1, synchronous, "a database reopened through chooseDB lost synchronous(NORMAL)")
+	assert.Equal(t, 2, tempStore, "a database reopened through chooseDB lost temp_store(MEMORY)")
+	assert.Equal(t, -16000, cacheSize, "a database reopened through chooseDB lost cache_size(-16000)")
 
 	// The transaction mode is a connection parameter rather than a pragma, so
 	// it can only be observed by what a write actually does. Under
@@ -77,4 +99,38 @@ func TestChooseDBPreservesSQLiteConcurrencyParams(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		require.NoError(t, db.Exec("INSERT INTO t (v) VALUES (?)", i).Error)
 	}
+}
+
+func TestConfigureSQLPoolDefaultsAndOverrides(t *testing.T) {
+	openThrowaway := func(t *testing.T) *sql.DB {
+		t.Helper()
+		db, err := gorm.Open(sqlite.Open(t.TempDir()+"/pool.db?"+common.SQLiteConcurrencyParams), &gorm.Config{})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+		return sqlDB
+	}
+
+	t.Run("sqlite defaults", func(t *testing.T) {
+		sqlDB := openThrowaway(t)
+		configureSQLPool(sqlDB, common.DatabaseTypeSQLite)
+		assert.Equal(t, 16, sqlDB.Stats().MaxOpenConnections)
+	})
+
+	t.Run("sqlite env overrides clamp idle to open", func(t *testing.T) {
+		t.Setenv("SQL_MAX_OPEN_CONNS", "8")
+		t.Setenv("SQL_MAX_IDLE_CONNS", "20")
+		t.Setenv("SQL_MAX_LIFETIME", "120")
+		t.Setenv("SQL_MAX_IDLE_TIME", "60")
+		sqlDB := openThrowaway(t)
+		configureSQLPool(sqlDB, common.DatabaseTypeSQLite)
+		assert.Equal(t, 8, sqlDB.Stats().MaxOpenConnections)
+	})
+
+	t.Run("non-sqlite keeps legacy defaults", func(t *testing.T) {
+		sqlDB := openThrowaway(t)
+		configureSQLPool(sqlDB, common.DatabaseTypeMySQL)
+		assert.Equal(t, 1000, sqlDB.Stats().MaxOpenConnections)
+	})
 }

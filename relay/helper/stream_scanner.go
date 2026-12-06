@@ -2,6 +2,7 @@ package helper
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -69,6 +70,17 @@ func getScannerBufferSize() int {
 	return DefaultMaxScannerBufferSize
 }
 
+var (
+	sseDataPrefix  = []byte("data:")
+	sseDonePrefix  = []byte("[DONE]")
+	scannerBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, InitialScannerBufferSize)
+			return &buf
+		},
+	}
+)
+
 // NewStreamScanner shares relay scanner configuration. Callers buffering bounded
 // task state may additionally cap a line without increasing the configured limit.
 func NewStreamScanner(reader io.Reader, maxBytes ...int) *bufio.Scanner {
@@ -79,6 +91,22 @@ func NewStreamScanner(reader io.Reader, maxBytes ...int) *bufio.Scanner {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, min(InitialScannerBufferSize, limit)), limit)
 	return scanner
+}
+
+func newPooledStreamScanner(reader io.Reader) (*bufio.Scanner, func()) {
+	limit := getScannerBufferSize()
+	if limit < InitialScannerBufferSize {
+		return NewStreamScanner(reader), func() {}
+	}
+	bufPtr := scannerBufPool.Get().(*[]byte)
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(*bufPtr, limit)
+	return scanner, func() {
+		if cap(*bufPtr) == InitialScannerBufferSize {
+			*bufPtr = (*bufPtr)[:InitialScannerBufferSize]
+			scannerBufPool.Put(bufPtr)
+		}
+	}
 }
 
 func copyCodexSSEHeaders(c *gin.Context, resp *http.Response) {
@@ -262,14 +290,14 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
 
 	var (
-		stopChan    = make(chan bool, 3) // 增加缓冲区避免阻塞
-		scanner     = NewStreamScanner(resp.Body)
-		ticker      = time.NewTicker(streamingTimeout)
-		pingTicker  *time.Ticker
-		writeMutex  sync.Mutex     // Mutex to protect concurrent writes
-		wg          sync.WaitGroup // 用于等待所有 goroutine 退出
-		cleanupOnce sync.Once
-		stopOnce    sync.Once
+		stopChan                 = make(chan bool, 3) // 增加缓冲区避免阻塞
+		scanner, releaseScanner  = newPooledStreamScanner(resp.Body)
+		ticker                   = time.NewTicker(streamingTimeout)
+		pingTicker               *time.Ticker
+		writeMutex               sync.Mutex     // Mutex to protect concurrent writes
+		wg                       sync.WaitGroup // 用于等待所有 goroutine 退出
+		cleanupOnce              sync.Once
+		stopOnce                 sync.Once
 	)
 
 	stop := func() {
@@ -289,11 +317,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		pingTicker = time.NewTicker(pingInterval)
 	}
 
-	logger.LogDebug(c, "relay timeout seconds: %d", common.RelayTimeout)
-	logger.LogDebug(c, "relay max idle conns: %d", common.RelayMaxIdleConns)
-	logger.LogDebug(c, "relay max idle conns per host: %d", common.RelayMaxIdleConnsPerHost)
-	logger.LogDebug(c, "streaming timeout seconds: %d", int64(streamingTimeout.Seconds()))
-	logger.LogDebug(c, "ping interval seconds: %d", int64(pingInterval.Seconds()))
+	if common.DebugEnabled {
+		logger.LogDebug(c, "relay timeout seconds: %d", common.RelayTimeout)
+		logger.LogDebug(c, "relay max idle conns: %d", common.RelayMaxIdleConns)
+		logger.LogDebug(c, "relay max idle conns per host: %d", common.RelayMaxIdleConnsPerHost)
+		logger.LogDebug(c, "streaming timeout seconds: %d", int64(streamingTimeout.Seconds()))
+		logger.LogDebug(c, "ping interval seconds: %d", int64(pingInterval.Seconds()))
+	}
 
 	cleanup := func() {
 		cleanupOnce.Do(func() {
@@ -311,6 +341,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			wg.Wait()
 		})
 	}
+	// CRITICAL LIFO order: releaseScanner MUST be deferred before cleanup so
+	// cleanup() completes wg.Wait() (ensuring the scanner goroutine has exited)
+	// before returning the pooled 64KB buffer to scannerBufPool.
+	defer releaseScanner()
 	// Ensure gin.Context is not returned to Gin's pool while any stream goroutine can still use it.
 	defer cleanup()
 
@@ -664,19 +698,24 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 
 			ticker.Reset(streamingTimeout)
-			data := scanner.Text()
-			logger.LogDebug(c, "stream scanner data: %s", data)
+			raw := scanner.Bytes()
+			if common.DebugEnabled {
+				logger.LogDebug(c, "stream scanner data: %s", string(raw))
+			}
 
-			if len(data) < 6 {
+			if len(raw) < 6 {
 				continue
 			}
 			// SSE 行只有两种合法形态：带前缀的数据行，以及裸 [DONE] 行（部分 vLLM/One-API
 			// 部署确实发送不带 "data: " 前缀的终止行）。不能对两种形态共用固定偏移切片：
 			// data[5:] 会把 "[DONE]" 切成 "]"，被当成垃圾数据帧计数、转发，进而触发
 			// processTokenData 反序列化失败 → 流中断误判 → 烧光换渠道重试预算并误熔断健康渠道。
-			if strings.HasPrefix(data, "data:") {
-				data = strings.TrimSpace(data[5:])
-			} else if !strings.HasPrefix(data, "[DONE]") {
+			var data string
+			if bytes.HasPrefix(raw, sseDataPrefix) {
+				data = string(bytes.TrimSpace(raw[5:]))
+			} else if bytes.HasPrefix(raw, sseDonePrefix) {
+				data = string(raw)
+			} else {
 				continue
 			}
 			if data == "" {
