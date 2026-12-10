@@ -411,6 +411,29 @@ func isHydrationCode(code string) bool {
 	return strings.Contains(code, "encrypted_content") || strings.Contains(code, "encrypted content")
 }
 
+// IsUpstreamDeserializationError 识别「上游把我们的请求体反序列化失败」类 400。
+//
+// 生产实证（2026-12-10，渠道 #78 cpa-kunyou，api.kunyou.asia）：
+//
+//	400 Invalid JSON data: Failed to deserialize the JSON body into the target type:
+//	input: data did not match any variant of untagged enum ResponseInput at line 1 column 443959
+//
+// 成因是该渠道内部把 chat 请求转成 Responses 请求时，对无参 function 工具
+// （properties 为空或缺省）生成了后端无法匹配的 item（根修见 openai sanitizer
+// 的 SanitizeEmptyToolParameters）。但同类 Rust serde 网关（zmx.xyz.hr 等）可能
+// 随时出现新的形状缺口，而 400 默认 status_not_retryable——一条请求在坏渠道上
+// 直接整单终止，用户看到 503。因此凡是命中「上游自己承认在反序列化请求体」
+// 措辞的错误，一律按渠道级不兼容处理：换渠道重试，不计客户端错误。
+func IsUpstreamDeserializationError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "untagged enum") ||
+		strings.Contains(msg, "failed to deserialize the json body") ||
+		strings.Contains(msg, "invalid json data: failed to deserialize")
+}
+
 // isHydrationMessage 是水合失败判据的唯一实现，三处调用点共用，避免口径漂移。
 //
 // 除了 "encrypted content could not be verified / decrypted" 这条主措辞，

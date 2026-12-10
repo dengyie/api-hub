@@ -424,6 +424,12 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if loadbalancer.IsCodexValidationBadRequest(err) {
 		return PolicyDecision{Action: "retry", Reason: "codex_validation_error", Source: "loadbalancer"}
 	}
+	// 上游请求体反序列化失败（如 kunyou 系 "untagged enum ResponseInput"）：
+	// 渠道级不兼容，换渠道重试。必须先于 alwaysSkipCodes / 状态码区间闸门，
+	// 否则 400 会在闸门处被 status_not_retryable 提前终止（理由同上水合族注释）。
+	if loadbalancer.IsUpstreamDeserializationError(err) {
+		return PolicyDecision{Action: "retry", Reason: "upstream_deserialization_error", Source: "loadbalancer"}
+	}
 	if loadbalancer.IsResponsesAPINotSupportedError(err) {
 		return PolicyDecision{Action: "retry", Reason: "responses_api_not_supported", Source: "loadbalancer"}
 	}

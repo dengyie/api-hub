@@ -225,6 +225,33 @@ func TestIsCodexValidationBadRequest(t *testing.T) {
 	assert.False(t, IsCodexValidationBadRequest(nil))
 }
 
+// 生产实证（2026-12-10，渠道 #78 cpa-kunyou）：kunyou 系 Rust serde 网关对
+// 无参 function 工具回 400 反序列化失败。必须识别为渠道级不兼容换渠道重试，
+// 而不是按 400 status_not_retryable 整单终止（用户侧表现为 503）。
+func TestIsUpstreamDeserializationError(t *testing.T) {
+	kunyouErr := types.NewErrorWithStatusCode(
+		errors.New(`Invalid JSON data: Failed to deserialize the JSON body into the target type: input: data did not match any variant of untagged enum ResponseInput at line 1 column 443959 (request id: 20261210112411356094772T58q3ef3)`),
+		types.ErrorCodeBadResponseBody,
+		http.StatusBadRequest,
+	)
+	assert.True(t, IsUpstreamDeserializationError(kunyouErr))
+
+	axumErr := types.NewErrorWithStatusCode(
+		errors.New(`Failed to deserialize the JSON body into the target type: messages: invalid type: string, expected a sequence at line 1 column 220`),
+		types.ErrorCodeBadResponseBody,
+		http.StatusBadRequest,
+	)
+	assert.True(t, IsUpstreamDeserializationError(axumErr))
+
+	normal400 := types.NewErrorWithStatusCode(
+		errors.New(`invalid parameter: temperature`),
+		types.ErrorCodeBadResponseBody,
+		http.StatusBadRequest,
+	)
+	assert.False(t, IsUpstreamDeserializationError(normal400))
+	assert.False(t, IsUpstreamDeserializationError(nil))
+}
+
 func TestAnyRouterLoadSaturationIsRateLimit(t *testing.T) {
 	errSaturated := types.NewErrorWithStatusCode(
 		errors.New(`{"error":{"message":"当前模型 gpt-6-astra 负载已经达到上限，请稍后重试 (request id: 20261011061804119294113i3RTqyyg)","type":"new_api_error","param":"","code":"get_channel_failed"}}`),

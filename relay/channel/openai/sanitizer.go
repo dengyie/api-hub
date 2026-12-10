@@ -355,6 +355,69 @@ func SanitizeAssistantReasoningHistory(request *dto.GeneralOpenAIRequest, info *
 	}
 }
 
+// IsKunyouStyleResponsesRelay 识别内部把 chat/completions 转成 Responses API
+// 的 Rust serde 中转（已实证的家族成员：api.kunyou.asia，渠道 #78 cpa-kunyou）。
+// 与 IsAgentRouterChannel 同款判据：BaseURL / 渠道名指纹。
+func IsKunyouStyleResponsesRelay(info *relaycommon.RelayInfo) bool {
+	if info == nil {
+		return false
+	}
+	haystacks := []string{info.ChannelBaseUrl}
+	if info.ChannelMeta != nil {
+		haystacks = append(haystacks, info.ChannelMeta.ChannelBaseUrl, info.ChannelMeta.ChannelName)
+	}
+	for _, haystack := range haystacks {
+		if strings.Contains(strings.ToLower(haystack), "kunyou") {
+			return true
+		}
+	}
+	return false
+}
+
+// SanitizeEmptyToolParameters 为无参 function 工具补全 JSON Schema。
+//
+// 生产实证（2026-12-10，渠道 #78）：kunyou 网关把 chat 请求内部转换为 Responses
+// 请求时，若 tools 里存在 parameters 缺失 / properties 为空或缺省的 function 工具，
+// 其 Rust 后端反序列化 input 时报 400 "data did not match any variant of untagged
+// enum ResponseInput"（疑似被降级成 custom tool，历史 function_call 项不再匹配）。
+// 客户端（ZCode / MCP）的无参工具恰恰就是这种 schema，且错误稳定复现 9/9；
+// 注入一个不参与 required 的占位属性后同样稳定 200。仅对识别为该家族的渠道生效，
+// 其余渠道保持请求原样。
+func SanitizeEmptyToolParameters(request *dto.GeneralOpenAIRequest, info *relaycommon.RelayInfo) {
+	if request == nil || len(request.Tools) == 0 || !IsKunyouStyleResponsesRelay(info) {
+		return
+	}
+	const placeholderProperty = "_schema_padding"
+	for i, tool := range request.Tools {
+		if !strings.EqualFold(tool.Type, "function") {
+			continue
+		}
+		params, ok := tool.Function.Parameters.(map[string]any)
+		if tool.Function.Parameters == nil {
+			params = map[string]any{"type": "object"}
+			ok = true
+		}
+		if !ok {
+			continue
+		}
+		props, propOk := params["properties"].(map[string]any)
+		if propOk && len(props) > 0 {
+			continue
+		}
+		if params == nil {
+			params = map[string]any{}
+		}
+		params["properties"] = map[string]any{
+			placeholderProperty: map[string]any{
+				"type":        "string",
+				"description": "Reserved placeholder; this tool takes no parameters.",
+			},
+		}
+		tool.Function.Parameters = params
+		request.Tools[i] = tool
+	}
+}
+
 // SanitizeDeveloperRole 将顶层 system 消息转换为 o-series 支持的 developer 角色。
 func SanitizeDeveloperRole(request *dto.GeneralOpenAIRequest, useDeveloperRole bool) {
 	if request == nil || !useDeveloperRole || len(request.Messages) == 0 {
@@ -418,6 +481,7 @@ func SanitizeProtocolStreamOptions(request *dto.GeneralOpenAIRequest, channelTyp
 // 3. 开发者角色转换 (system -> developer for o-series)
 // 4. 协议兼容性过滤 (非原生 OpenAI / Azure 渠道裁剪 StreamOptions)
 // 5. 渠道自定义裁剪参数保底剥离 (StripUnsupportedParams)
+// 6. 无参工具 schema 兜底 (SanitizeEmptyToolParameters, 仅 kunyou 系渠道)
 func PostIntentSanitizeRequest(request *dto.GeneralOpenAIRequest, info *relaycommon.RelayInfo) {
 	if request == nil || info == nil {
 		return
@@ -428,4 +492,5 @@ func PostIntentSanitizeRequest(request *dto.GeneralOpenAIRequest, info *relaycom
 	SanitizeDeveloperRole(request, capabilities.UseDeveloperRole)
 	SanitizeProtocolStreamOptions(request, info.ChannelType)
 	StripUnsupportedParams(request, info.ChannelId, info.OriginModelName, info)
+	SanitizeEmptyToolParameters(request, info)
 }
