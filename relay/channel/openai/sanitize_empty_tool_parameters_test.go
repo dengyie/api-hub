@@ -80,6 +80,19 @@ func TestSanitizeEmptyToolParameters(t *testing.T) {
 		assert.Nil(t, req.Tools[0].Function.Parameters)
 	})
 
+	t.Run("non-map parameters (stringified schema) untouched", func(t *testing.T) {
+		req := &dto.GeneralOpenAIRequest{
+			Tools: []dto.ToolCallRequest{
+				{Type: "function", Function: dto.FunctionRequest{
+					Name:       "get_time",
+					Parameters: `{"type":"object"}`,
+				}},
+			},
+		}
+		SanitizeEmptyToolParameters(req, kunyouInfo)
+		assert.Equal(t, `{"type":"object"}`, req.Tools[0].Function.Parameters)
+	})
+
 	t.Run("custom tools untouched", func(t *testing.T) {
 		req := &dto.GeneralOpenAIRequest{
 			Tools: []dto.ToolCallRequest{
