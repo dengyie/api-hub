@@ -1,6 +1,7 @@
 package model
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -207,4 +208,317 @@ func TestChannelExpiryGuardGMT8BoundaryAndFailClosed(t *testing.T) {
 	assert.True(t, blocked)
 	assert.Equal(t, ChannelGuardTripExpiry, kind)
 	assert.Contains(t, reason, "有效期配置无效")
+}
+
+func TestChannelBudgetDBSeedErrorFailsClosedAndPreservesLedger(t *testing.T) {
+	setupChannelBudgetLedgerTest(t)
+
+	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	restoreNow := SetChannelQuotaNowFunc(func() time.Time { return now.UTC() })
+	defer restoreNow()
+
+	setting := dto.ChannelSettings{
+		BudgetCurrency:              "CNY",
+		BudgetCapTotal:              30,
+		BudgetStopThreshold:         28,
+		BudgetInputPricePerMillion:  2,
+		BudgetOutputPricePerMillion: 8,
+	}
+	ch := Channel{
+		Name:   "fail-closed-db-err",
+		Type:   1,
+		Key:    "k",
+		Status: common.ChannelStatusEnabled,
+		Models: "deepseek-v4-flash",
+		Group:  "default",
+	}
+	ch.SetSetting(setting)
+	require.NoError(t, ch.Insert())
+
+	res1, err := RecordChannelConservativeBudgetUsage(ch.Id, ch.Name, setting, 1_000_000, 1_000_000, false)
+	require.NoError(t, err)
+	assert.Equal(t, int64(10_000_000), res1.Ledger.AccumulatedCostMicros)
+
+	ResetAllChannelQuotaCapStates()
+
+	var tripNotifies atomic.Int32
+	RegisterChannelGuardTripHandler(func(channelID int, channelName string, kind ChannelGuardTripKind, reason string) {
+		tripNotifies.Add(1)
+	})
+
+	// Simulate transient DB table unavailability
+	require.NoError(t, DB.Exec("ALTER TABLE channel_budget_ledgers RENAME TO channel_budget_ledgers_bak").Error)
+	restored := false
+	t.Cleanup(func() {
+		if !restored {
+			_ = DB.Exec("ALTER TABLE channel_budget_ledgers_bak RENAME TO channel_budget_ledgers").Error
+		}
+	})
+
+	blocked, reason, kind := CheckChannelGuard(&ch)
+	assert.True(t, blocked, "DB seed error must fail closed")
+	assert.Equal(t, ChannelGuardTripLedgerError, kind)
+	assert.Contains(t, reason, "预算账本读取失败")
+	assert.Equal(t, int32(0), tripNotifies.Load(), "transient ledger error must not permanently disable channel")
+
+	// Failed persist while unseeded must return error and must NOT reset historical ledger once DB recovers
+	resErr, recordErr := RecordChannelConservativeBudgetUsage(ch.Id, ch.Name, setting, 1_000_000, 0, false)
+	require.Error(t, recordErr)
+	require.NotNil(t, resErr)
+
+	require.NoError(t, DB.Exec("ALTER TABLE channel_budget_ledgers_bak RENAME TO channel_budget_ledgers").Error)
+	restored = true
+
+	// Recovery must read back the untouched 10 CNY row cleanly
+	ResetAllChannelQuotaCapStates()
+	blockedAfter, _, kindAfter := CheckChannelGuard(&ch)
+	assert.False(t, blockedAfter)
+	assert.Equal(t, ChannelGuardTripNone, kindAfter)
+
+	ledger, err := GetChannelBudgetLedger(ch.Id)
+	require.NoError(t, err)
+	assert.Equal(t, int64(10_000_000), ledger.AccumulatedCostMicros)
+	assert.Equal(t, int64(1), ledger.TotalRequests)
+}
+
+func TestChannelBudgetAtomicIncrementAcrossExternalWriters(t *testing.T) {
+	setupChannelBudgetLedgerTest(t)
+
+	setting := dto.ChannelSettings{
+		BudgetCurrency:              "CNY",
+		BudgetCapTotal:              30,
+		BudgetStopThreshold:         28,
+		BudgetInputPricePerMillion:  2,
+		BudgetOutputPricePerMillion: 8,
+	}
+	ch := Channel{
+		Name:   "multi-slot-atomic",
+		Type:   1,
+		Key:    "k",
+		Status: common.ChannelStatusEnabled,
+		Models: "deepseek-v4-flash",
+		Group:  "default",
+	}
+	ch.SetSetting(setting)
+	require.NoError(t, ch.Insert())
+
+	_, err := RecordChannelConservativeBudgetUsage(ch.Id, ch.Name, setting, 1_000_000, 1_000_000, false) // 10 CNY
+	require.NoError(t, err)
+
+	// Simulate another SO_REUSEPORT process writing +5 CNY directly to SQLite while our memory cache stays stale at 10 CNY
+	require.NoError(t, DB.Exec(
+		"UPDATE channel_budget_ledgers SET accumulated_cost_micros = accumulated_cost_micros + ?, total_requests = total_requests + 1 WHERE channel_id = ?",
+		5_000_000, ch.Id,
+	).Error)
+
+	res, err := RecordChannelConservativeBudgetUsage(ch.Id, ch.Name, setting, 1_500_000, 0, false) // +3 CNY
+	require.NoError(t, err)
+	assert.Equal(t, int64(18_000_000), res.Ledger.AccumulatedCostMicros, "atomic SQL increment must preserve external writer delta")
+	assert.Equal(t, int64(3), res.Ledger.TotalRequests)
+
+	ResetAllChannelQuotaCapStates()
+	ledger, err := GetChannelBudgetLedger(ch.Id)
+	require.NoError(t, err)
+	assert.Equal(t, int64(18_000_000), ledger.AccumulatedCostMicros)
+	assert.Equal(t, int64(3), ledger.TotalRequests)
+}
+
+func TestChannelBudgetConcurrentRecordsAndInvalidationsNoLostUpdates(t *testing.T) {
+	setupChannelBudgetLedgerTest(t)
+
+	sqlDB, err := DB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+
+	setting := dto.ChannelSettings{
+		BudgetCurrency:              "CNY",
+		BudgetCapTotal:              100,
+		BudgetStopThreshold:         90,
+		BudgetInputPricePerMillion:  2,
+		BudgetOutputPricePerMillion: 8,
+	}
+	ch := Channel{
+		Name:   "concurrent-ledger",
+		Type:   1,
+		Key:    "k",
+		Status: common.ChannelStatusEnabled,
+		Models: "deepseek-v4-flash",
+		Group:  "default",
+	}
+	ch.SetSetting(setting)
+	require.NoError(t, ch.Insert())
+
+	const workers = 15
+	const iterations = 3
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*iterations)
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				if _, recErr := RecordChannelConservativeBudgetUsage(ch.Id, ch.Name, setting, 100_000, 100_000, false); recErr != nil {
+					errs <- recErr
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 25 {
+			InvalidateChannelBudgetLedgerState(ch.Id)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for recErr := range errs {
+		require.NoError(t, recErr)
+	}
+
+	InvalidateChannelBudgetLedgerState(ch.Id)
+	ledger, err := GetChannelBudgetLedger(ch.Id)
+	require.NoError(t, err)
+	// Each call: 100k*2 + 100k*8 = 1,000,000 micros (1 CNY)
+	assert.Equal(t, int64(workers*iterations), ledger.TotalRequests)
+	assert.Equal(t, int64(workers*iterations)*1_000_000, ledger.AccumulatedCostMicros)
+}
+
+func TestChannelBudgetThresholdRaiseClearsTripAndRetripsFreshly(t *testing.T) {
+	setupChannelBudgetLedgerTest(t)
+
+	t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	now := t0
+	restoreNow := SetChannelQuotaNowFunc(func() time.Time { return now })
+	defer restoreNow()
+
+	setting1 := dto.ChannelSettings{
+		BudgetCurrency:              "CNY",
+		BudgetCapTotal:              30,
+		BudgetStopThreshold:         28,
+		BudgetInputPricePerMillion:  2,
+		BudgetOutputPricePerMillion: 8,
+	}
+	ch := Channel{
+		Name:   "recharge-channel",
+		Type:   1,
+		Key:    "k",
+		Status: common.ChannelStatusEnabled,
+		Models: "deepseek-v4-flash",
+		Group:  "default",
+	}
+	ch.SetSetting(setting1)
+	require.NoError(t, ch.Insert())
+
+	resTrip1, err := RecordChannelConservativeBudgetUsage(ch.Id, ch.Name, setting1, 2_000_000, 3_000_000, false) // 4 + 24 = 28 CNY
+	require.NoError(t, err)
+	assert.True(t, resTrip1.Tripped)
+	assert.True(t, resTrip1.JustTripped)
+	assert.Equal(t, t0.Unix(), resTrip1.Ledger.TrippedAt)
+	assert.Contains(t, resTrip1.Reason, "30 元预算已用尽")
+
+	// Recharge / raise limit to cap 60, stop 58
+	now = t0.Add(time.Hour)
+	setting2 := setting1
+	setting2.BudgetCapTotal = 60
+	setting2.BudgetStopThreshold = 58
+	ch.SetSetting(setting2)
+
+	// Next small request below new threshold clears stale trip metadata
+	resUnder, err := RecordChannelConservativeBudgetUsage(ch.Id, ch.Name, setting2, 500_000, 0, false) // +1 -> 29 CNY
+	require.NoError(t, err)
+	assert.False(t, resUnder.Tripped)
+	assert.False(t, resUnder.JustTripped)
+	assert.Equal(t, int64(0), resUnder.Ledger.TrippedAt)
+	assert.Empty(t, resUnder.Ledger.TrippedReason)
+	blocked, _, _ := CheckChannelGuard(&ch)
+	assert.False(t, blocked)
+
+	// Crossing new 58 CNY threshold records fresh TrippedAt and Reason
+	now = t0.Add(2 * time.Hour)
+	resTrip2, err := RecordChannelConservativeBudgetUsage(ch.Id, ch.Name, setting2, 500_000, 3_500_000, false) // +29 -> 58 CNY
+	require.NoError(t, err)
+	assert.True(t, resTrip2.Tripped)
+	assert.True(t, resTrip2.JustTripped)
+	assert.Equal(t, now.Unix(), resTrip2.Ledger.TrippedAt)
+	assert.Contains(t, resTrip2.Reason, "60 元预算已用尽")
+	assert.Contains(t, resTrip2.Reason, "58.00 元")
+
+	// Jumping directly across a newly raised threshold on the very first request also overwrites stale trip info
+	now = t0.Add(3 * time.Hour)
+	setting3 := setting2
+	setting3.BudgetCapTotal = 80
+	setting3.BudgetStopThreshold = 60
+	ch.SetSetting(setting3)
+	resJump, err := RecordChannelConservativeBudgetUsage(ch.Id, ch.Name, setting3, 1_500_000, 0, false) // +3 -> 61 CNY >= 60
+	require.NoError(t, err)
+	assert.True(t, resJump.Tripped)
+	assert.True(t, resJump.JustTripped)
+	assert.Equal(t, now.Unix(), resJump.Ledger.TrippedAt)
+	assert.Contains(t, resJump.Reason, "80 元预算已用尽")
+	assert.Contains(t, resJump.Reason, "60.00 元")
+}
+
+func TestChannelDeleteCleansBudgetLedgerOnAllPaths(t *testing.T) {
+	setupChannelBudgetLedgerTest(t)
+
+	setting := dto.ChannelSettings{
+		BudgetCurrency:              "CNY",
+		BudgetCapTotal:              30,
+		BudgetStopThreshold:         28,
+		BudgetInputPricePerMillion:  2,
+		BudgetOutputPricePerMillion: 8,
+	}
+	makeChannel := func(name string, status int) Channel {
+		c := Channel{
+			Name:   name,
+			Type:   1,
+			Key:    "k",
+			Status: status,
+			Models: "deepseek-v4-flash",
+			Group:  "default",
+		}
+		c.SetSetting(setting)
+		require.NoError(t, c.Insert())
+		_, err := RecordChannelConservativeBudgetUsage(c.Id, c.Name, setting, 2_000_000, 3_000_000, false) // tripped 28 CNY
+		require.NoError(t, err)
+		return c
+	}
+
+	cDelete := makeChannel("single-delete", common.ChannelStatusEnabled)
+	cBatch := makeChannel("batch-delete", common.ChannelStatusEnabled)
+	cDisabled := makeChannel("disabled-delete", common.ChannelStatusManuallyDisabled)
+
+	require.NoError(t, cDelete.Delete())
+	_, err := BatchDeleteChannels([]int{cBatch.Id})
+	require.NoError(t, err)
+	deletedCount, err := DeleteDisabledChannel()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deletedCount)
+
+	var count int64
+	require.NoError(t, DB.Model(&ChannelBudgetLedger{}).Where("channel_id IN ?", []int{cDelete.Id, cBatch.Id, cDisabled.Id}).Count(&count).Error)
+	assert.Zero(t, count, "all three channel deletion paths must delete channel_budget_ledgers rows")
+
+	// Reusing a deleted channel ID (common in SQLite without AUTOINCREMENT) must start clean at 0
+	reused := Channel{
+		Id:     cDelete.Id,
+		Name:   "reused-id-channel",
+		Type:   1,
+		Key:    "k",
+		Status: common.ChannelStatusEnabled,
+		Models: "deepseek-v4-flash",
+		Group:  "default",
+	}
+	reused.SetSetting(setting)
+	require.NoError(t, reused.Insert())
+
+	blocked, _, kind := CheckChannelGuard(&reused)
+	assert.False(t, blocked)
+	assert.Equal(t, ChannelGuardTripNone, kind)
+	freshLedger, err := GetChannelBudgetLedger(reused.Id)
+	require.NoError(t, err)
+	assert.Zero(t, freshLedger.AccumulatedCostMicros)
 }

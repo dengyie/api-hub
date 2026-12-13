@@ -70,9 +70,16 @@ func GetChannelBudgetStatus(c *gin.Context) {
 		remainingTotal = math.Max(0, capTotal-accumulatedCost)
 	}
 
-	trippedReason := ledger.TrippedReason
-	if blocked && trippedReason == "" {
+	trippedReason := ""
+	trippedAt := int64(0)
+	if blocked {
 		trippedReason = blockReason
+		if blockKind == model.ChannelGuardTripBudget {
+			trippedAt = ledger.TrippedAt
+			if ledger.TrippedReason != "" {
+				trippedReason = ledger.TrippedReason
+			}
+		}
 	}
 
 	resp := channelBudgetStatusResponse{
@@ -94,9 +101,9 @@ func GetChannelBudgetStatus(c *gin.Context) {
 		AccumulatedCost:             accumulatedCost,
 		RemainingUntilStop:          remainingUntilStop,
 		RemainingTotalBudget:        remainingTotal,
-		Tripped:                     blocked || ledger.TrippedAt > 0,
+		Tripped:                     blocked,
 		TrippedReason:               trippedReason,
-		TrippedAt:                   ledger.TrippedAt,
+		TrippedAt:                   trippedAt,
 		UpdatedAt:                   ledger.UpdatedAt,
 	}
 	common.ApiSuccess(c, resp)

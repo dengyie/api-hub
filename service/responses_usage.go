@@ -23,6 +23,7 @@ type ResponsesUsageAccumulator struct {
 	hasNonTextOutput bool
 	started          bool
 	finished         bool
+	estimatedLocally bool
 }
 
 func NewResponsesUsageAccumulator(info *relaycommon.RelayInfo) *ResponsesUsageAccumulator {
@@ -113,6 +114,7 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	if a.usage.CompletionTokens == 0 {
 		if output := a.outputText.String(); output != "" {
 			a.usage.CompletionTokens = CountTextToken(output, a.info.GetUpstreamModelName())
+			a.estimatedLocally = true
 		}
 	}
 	// Upstream bills the prompt as soon as it starts generating, so a stream
@@ -121,12 +123,22 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	billsPrompt := a.usage.CompletionTokens != 0 || (a.started && !a.info.StreamStatus.ResponseFailed())
 	if a.usage.PromptTokens == 0 && billsPrompt {
 		a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
+		a.estimatedLocally = true
 	}
 	a.usage.TotalTokens = a.usage.PromptTokens + a.usage.CompletionTokens
 	if a.usage.BillingUsage != nil {
 		a.usage.BillingUsage = dto.CloneBillingUsageWithEstimatedCompletion(a.usage.BillingUsage, a.usage.CompletionTokens)
 	}
 	return a.usage
+}
+
+// EstimatedLocally reports whether Finish filled either prompt or completion tokens
+// from local estimation rather than upstream-reported usage.
+func (a *ResponsesUsageAccumulator) EstimatedLocally() bool {
+	if a == nil {
+		return false
+	}
+	return a.estimatedLocally
 }
 
 // HasBillableToolOrImageOutput reports whether the stream observed any

@@ -135,6 +135,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		// 在整轮重试失败后决定，避免重试成功时同一次请求结算两次。
 		if info != nil && accumulator.HasBillableOutput() {
 			usage := accumulator.Finish()
+			if accumulator.EstimatedLocally() {
+				common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+			}
 			if usage != nil && (usage.TotalTokens > 0 || accumulator.HasBillableToolOrImageOutput()) {
 				info.RecordInterruptedUsage(usage)
 			}
@@ -143,7 +146,11 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
-	return accumulator.Finish(), nil
+	usage := accumulator.Finish()
+	if accumulator.EstimatedLocally() {
+		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+	}
+	return usage, nil
 }
 
 func rewriteSGLangResponsesCreatedAt(info *relaycommon.RelayInfo, payload []byte, path string, createdAt dto.IntValue) []byte {

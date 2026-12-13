@@ -409,7 +409,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			if incoming.err != nil {
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, incoming.err)
 				state.closeAfter = true
-				ConsumeResponsesQuota(c, info, accumulator.Finish())
+				finishResponsesStreamQuota(c, info, accumulator)
 				return nil
 			}
 			info.SetFirstResponseTime()
@@ -460,7 +460,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 						s.lastResponseID = responseID
 						state.terminal, state.closeAfter = &incoming, ambiguous
-						ConsumeResponsesQuota(c, info, accumulator.Finish())
+						finishResponsesStreamQuota(c, info, accumulator)
 						return nil
 					}
 					if rejection.Error == nil {
@@ -510,7 +510,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				}
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				state.terminal = &incoming
-				ConsumeResponsesQuota(c, info, accumulator.Finish())
+				finishResponsesStreamQuota(c, info, accumulator)
 				return nil
 			}
 			if err := s.writeClient(incoming.kind, incoming.body); err != nil {
@@ -539,14 +539,22 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		case <-idle.C:
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, context.DeadlineExceeded)
 			state.closeAfter = true
-			ConsumeResponsesQuota(c, info, accumulator.Finish())
+			finishResponsesStreamQuota(c, info, accumulator)
 			return nil
 		case <-s.ctx.Done():
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, s.ctx.Err())
-			ConsumeResponsesQuota(c, info, accumulator.Finish())
+			finishResponsesStreamQuota(c, info, accumulator)
 			return nil
 		}
 	}
+}
+
+func finishResponsesStreamQuota(c *gin.Context, info *relaycommon.RelayInfo, accumulator *service.ResponsesUsageAccumulator) {
+	usage := accumulator.Finish()
+	if accumulator.EstimatedLocally() {
+		common.SetContextKey(c, appconstant.ContextKeyLocalCountTokens, true)
+	}
+	ConsumeResponsesQuota(c, info, usage)
 }
 
 // A single generation is active, but a cancel can fail independently. Correlate

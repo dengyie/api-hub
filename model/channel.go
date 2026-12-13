@@ -760,6 +760,10 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 		if err := deleteParamStripRulesForChannel(id); err != nil {
 			common.SysLog(fmt.Sprintf("failed to delete param strip rules for channel %d: %v", id, err))
 		}
+		if err := deleteChannelBudgetLedgerForChannel(id); err != nil {
+			common.SysLog(fmt.Sprintf("failed to delete budget ledger for channel %d: %v", id, err))
+		}
+		InvalidateChannelQuotaCapState(id)
 	}
 	return deletedCount, nil
 }
@@ -845,13 +849,16 @@ func (channel *Channel) Update() error {
 	if channel.Setting != nil && *channel.Setting != "" {
 		if existing, err := GetChannelById(channel.Id, true); err == nil && existing != nil &&
 			existing.Setting != nil && *existing.Setting != "" {
-			merged, mergeErr := mergePanelHiddenSettingKeys(*channel.Setting, *existing.Setting)
+			merged, mergeErr := MergePanelHiddenSettingKeys(*channel.Setting, *existing.Setting)
 			if mergeErr != nil {
 				// 合并失败宁可保留原样也不能吞掉更新：旧值不可解析时新值照写
 				common.SysLog(fmt.Sprintf("channel #%d setting hidden-key merge failed, writing incoming setting as-is: %v", channel.Id, mergeErr))
 			} else {
 				channel.Setting = &merged
 			}
+		}
+		if err := channel.ValidateSettings(); err != nil {
+			return err
 		}
 	}
 	// If this is a multi-key channel, recalculate MultiKeySize based on the current key list to avoid inconsistency after editing keys
@@ -952,6 +959,9 @@ func (channel *Channel) Delete() error {
 	// 清理失败不阻塞删除：表会残留几行无害数据，而删不掉渠道才是真的坏事。
 	if err := deleteParamStripRulesForChannel(channel.Id); err != nil {
 		common.SysLog(fmt.Sprintf("failed to delete param strip rules for channel %d: %v", channel.Id, err))
+	}
+	if err := deleteChannelBudgetLedgerForChannel(channel.Id); err != nil {
+		common.SysLog(fmt.Sprintf("failed to delete budget ledger for channel %d: %v", channel.Id, err))
 	}
 	InvalidateChannelQuotaCapState(channel.Id)
 	return nil
@@ -1457,6 +1467,10 @@ func DeleteDisabledChannel() (int64, error) {
 		if err := deleteParamStripRulesForChannel(id); err != nil {
 			common.SysLog(fmt.Sprintf("failed to delete param strip rules for channel %d: %v", id, err))
 		}
+		if err := deleteChannelBudgetLedgerForChannel(id); err != nil {
+			common.SysLog(fmt.Sprintf("failed to delete budget ledger for channel %d: %v", id, err))
+		}
+		InvalidateChannelQuotaCapState(id)
 	}
 	return deletedCount, nil
 }
@@ -1600,14 +1614,14 @@ func (channel *Channel) SetSetting(setting dto.ChannelSettings) {
 	channel.Setting = common.GetPointer[string](string(settingBytes))
 }
 
-// mergePanelHiddenSettingKeys 把旧 setting JSON 里「面板不渲染的后端开关」
+// MergePanelHiddenSettingKeys 把旧 setting JSON 里「面板不渲染的后端开关」
 // （dto.PanelHiddenSettingKeys）回填进新 setting JSON：新 JSON **缺键**才回填，
 // 显式提供的值（哪怕 false）一律以新值为准——API/SQL 的改写与关闭必须仍然
 // 有效。两侧的未知键（前后端都不认识的）原样保留，不做任何清理。
 //
 // 两端都必须按 map 解析而不是 dto.ChannelSettings 结构体：结构体往返会丢弃
 // 双方不在 struct 里的键，等于换一种方式丢配置。
-func mergePanelHiddenSettingKeys(newSetting, oldSetting string) (string, error) {
+func MergePanelHiddenSettingKeys(newSetting, oldSetting string) (string, error) {
 	var newMap, oldMap map[string]any
 	if err := common.UnmarshalJsonStr(newSetting, &newMap); err != nil {
 		return newSetting, fmt.Errorf("incoming setting is not a JSON object: %w", err)
@@ -1633,6 +1647,10 @@ func mergePanelHiddenSettingKeys(newSetting, oldSetting string) (string, error) 
 		return newSetting, err
 	}
 	return string(merged), nil
+}
+
+func mergePanelHiddenSettingKeys(newSetting, oldSetting string) (string, error) {
+	return MergePanelHiddenSettingKeys(newSetting, oldSetting)
 }
 
 func (channel *Channel) GetOtherSettings() dto.ChannelOtherSettings {

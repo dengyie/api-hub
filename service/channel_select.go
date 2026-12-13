@@ -612,7 +612,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			if pin.Source == dto.PinSourceOriginTask {
 				return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
 			}
-			if (kind == model.ChannelGuardTripExpiry || kind == model.ChannelGuardTripBudget) && reason != "" {
+			if (kind == model.ChannelGuardTripExpiry || kind == model.ChannelGuardTripBudget || kind == model.ChannelGuardTripLedgerError) && reason != "" {
 				return nil, "", &ChannelSelectError{StatusCode: http.StatusForbidden, Message: reason}
 			}
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)

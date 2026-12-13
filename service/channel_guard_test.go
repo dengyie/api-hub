@@ -11,6 +11,7 @@ import (
 	"github.com/dengyie/apihub/model"
 	relaycommon "github.com/dengyie/apihub/relay/common"
 	kitdto "github.com/dengyie/apihub/relaykit/dto"
+	"github.com/dengyie/apihub/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -231,4 +232,173 @@ func TestChannelGuardSweepDisablesExpiredChannelAndFallsBack(t *testing.T) {
 	require.Nil(t, selErr)
 	require.NotNil(t, picked)
 	assert.Equal(t, fb.Id, picked.Id)
+}
+
+func TestPostTextConsumeQuotaUsesCanonicalBillingUsageAndEstimatedFlag(t *testing.T) {
+	db := setupChannelGuardTest(t)
+	oldLogDB := model.LOG_DB
+	oldLogConsume := common.LogConsumeEnabled
+	oldBatch := common.BatchUpdateEnabled
+	model.LOG_DB = db
+	common.LogConsumeEnabled = true
+	common.BatchUpdateEnabled = false
+	t.Cleanup(func() {
+		model.LOG_DB = oldLogDB
+		common.LogConsumeEnabled = oldLogConsume
+		common.BatchUpdateEnabled = oldBatch
+	})
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}, &model.SubscriptionOrder{}, &model.UserSubscription{}))
+
+	user := model.User{
+		Username: "guard-test-user",
+		Quota:    100_000_000,
+		Status:   common.UserStatusEnabled,
+		Group:    "default",
+	}
+	require.NoError(t, db.Create(&user).Error)
+	tok := model.Token{
+		UserId:      user.Id,
+		Key:         "sk-guard-test",
+		Name:        "guard-test",
+		RemainQuota: 100_000_000,
+		Status:      common.TokenStatusEnabled,
+	}
+	require.NoError(t, db.Create(&tok).Error)
+
+	chSetting := kitdto.ChannelSettings{
+		BudgetCurrency:              "CNY",
+		BudgetCapTotal:              30,
+		BudgetStopThreshold:         28,
+		BudgetInputPricePerMillion:  2,
+		BudgetOutputPricePerMillion: 8,
+	}
+	ch := model.Channel{
+		Id:     711,
+		Type:   constant.ChannelTypeOpenAI,
+		Key:    "k",
+		Status: common.ChannelStatusEnabled,
+		Name:   "canonical-usage-channel",
+		Models: "gpt-5.1",
+		Group:  "default",
+	}
+	ch.SetSetting(chSetting)
+	require.NoError(t, db.Create(&ch).Error)
+
+	// 1. Canonical BillingUsage with zero top-level prompt/completion tokens:
+	//    1,000,000 input (800,000 cached, ignored conservatively) * 2 + 500,000 output * 8 = 6.00 CNY (6,000,000 micros).
+	ctx1, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx1.Set("request_id", "req-guard-canonical-1")
+	relayInfo1 := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatOpenAIResponses,
+		OriginModelName: "gpt-5.1",
+		UsingGroup:      "default",
+		UserId:          user.Id,
+		TokenId:         tok.Id,
+		StartTime:       time.Now(),
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId:      ch.Id,
+			ChannelName:    ch.Name,
+			ChannelSetting: chSetting,
+		},
+	}
+	responsesUsage := &kitdto.Usage{
+		InputTokens:  1_000_000,
+		OutputTokens: 500_000,
+		TotalTokens:  1_500_000,
+		InputTokensDetails: &kitdto.InputTokenDetails{
+			CachedTokens: 800_000,
+		},
+	}
+	originUsage := &kitdto.Usage{
+		BillingUsage: kitdto.NewOpenAIResponsesBillingUsage(responsesUsage),
+	}
+	PostTextConsumeQuota(ctx1, relayInfo1, originUsage, nil)
+
+	ledger1, err := model.GetChannelBudgetLedger(ch.Id)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1_000_000), ledger1.TotalPromptTokens)
+	assert.Equal(t, int64(500_000), ledger1.TotalCompletionTokens)
+	assert.Equal(t, int64(6_000_000), ledger1.AccumulatedCostMicros)
+	assert.Equal(t, int64(0), ledger1.EstimatedFallbackCount)
+
+	// 2. BillingUsage.Estimated == true triggers the 1.25x conservative fallback ceiling
+	ctx2, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx2.Set("request_id", "req-guard-estimated-2")
+	relayInfo2 := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatOpenAIResponses,
+		OriginModelName: "gpt-5.1",
+		UsingGroup:      "default",
+		UserId:          user.Id,
+		TokenId:         tok.Id,
+		StartTime:       time.Now(),
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId:      ch.Id,
+			ChannelName:    ch.Name,
+			ChannelSetting: chSetting,
+		},
+	}
+	estBilling := kitdto.NewOpenAIResponsesBillingUsage(&kitdto.Usage{InputTokens: 800_000, OutputTokens: 400_000})
+	estBilling.Estimated = true
+	estUsage := &kitdto.Usage{
+		PromptTokens:     800_000,
+		CompletionTokens: 400_000,
+		TotalTokens:      1_200_000,
+		BillingUsage:     estBilling,
+	}
+	PostTextConsumeQuota(ctx2, relayInfo2, estUsage, nil)
+
+	ledger2, err := model.GetChannelBudgetLedger(ch.Id)
+	require.NoError(t, err)
+	// + (1,000,000 * 2 + 500,000 * 8) = +6,000,000 micros -> 12,000,000 micros
+	assert.Equal(t, int64(2_000_000), ledger2.TotalPromptTokens)
+	assert.Equal(t, int64(1_000_000), ledger2.TotalCompletionTokens)
+	assert.Equal(t, int64(12_000_000), ledger2.AccumulatedCostMicros)
+	assert.Equal(t, int64(1), ledger2.EstimatedFallbackCount)
+
+	// 3. ResponsesUsageAccumulator.Finish sets EstimatedLocally when estimating missing upstream usage
+	accInfo := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"}}
+	accInfo.SetEstimatePromptTokens(250)
+	acc := NewResponsesUsageAccumulator(accInfo)
+	acc.Observe(&kitdto.ResponsesStreamResponse{Type: "response.output_text.delta", Delta: "hello world"})
+	accUsage := acc.Finish()
+	assert.True(t, acc.EstimatedLocally())
+	assert.Equal(t, 250, accUsage.PromptTokens)
+	assert.Greater(t, accUsage.CompletionTokens, 0)
+}
+
+func TestChannelGuardSweepDoesNotDisableOnLedgerReadError(t *testing.T) {
+	db := setupChannelGuardTest(t)
+
+	ch := model.Channel{
+		Id:     712,
+		Type:   constant.ChannelTypeOpenAI,
+		Key:    "k",
+		Status: common.ChannelStatusEnabled,
+		Name:   "sweep-transient-db-err",
+		Models: "deepseek-v4-flash",
+		Group:  "default",
+	}
+	ch.SetSetting(kitdto.ChannelSettings{
+		BudgetCurrency:              "CNY",
+		BudgetCapTotal:              30,
+		BudgetStopThreshold:         28,
+		BudgetInputPricePerMillion:  2,
+		BudgetOutputPricePerMillion: 8,
+	})
+	require.NoError(t, db.Create(&ch).Error)
+
+	require.NoError(t, db.Exec("ALTER TABLE channel_budget_ledgers RENAME TO channel_budget_ledgers_bak").Error)
+	t.Cleanup(func() {
+		_ = db.Exec("ALTER TABLE channel_budget_ledgers_bak RENAME TO channel_budget_ledgers").Error
+	})
+
+	blocked, _, kind := model.CheckChannelGuard(&ch)
+	assert.True(t, blocked)
+	assert.Equal(t, model.ChannelGuardTripLedgerError, kind)
+
+	RunChannelGuardSweepOnce()
+
+	var row model.Channel
+	require.NoError(t, db.First(&row, ch.Id).Error)
+	assert.Equal(t, common.ChannelStatusEnabled, row.Status, "transient ledger read error must not permanently disable channel during sweep")
 }

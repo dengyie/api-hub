@@ -393,6 +393,7 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
 	billingUsage := effectiveBillingUsage(usage)
+	budgetUsage := billingUsage
 	if usage == nil {
 		extraContent = append(extraContent, "上游无计费信息")
 	}
@@ -457,7 +458,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
 
-	RecordChannelBudgetAfterConsume(ctx, relayInfo, originUsage, summary)
+	RecordChannelBudgetAfterConsume(ctx, relayInfo, budgetUsage, summary)
 
 	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
 		logger.LogError(ctx, "error settling billing: "+err.Error())

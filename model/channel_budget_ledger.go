@@ -9,6 +9,7 @@ import (
 
 	"github.com/dengyie/apihub/common"
 	kitdto "github.com/dengyie/apihub/relaykit/dto"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -18,10 +19,11 @@ const BudgetMicrosPerUnit = 1_000_000.0
 type ChannelGuardTripKind string
 
 const (
-	ChannelGuardTripNone   ChannelGuardTripKind = ""
-	ChannelGuardTripExpiry ChannelGuardTripKind = "expiry"
-	ChannelGuardTripBudget ChannelGuardTripKind = "budget"
-	ChannelGuardTripQuota  ChannelGuardTripKind = "quota"
+	ChannelGuardTripNone        ChannelGuardTripKind = ""
+	ChannelGuardTripExpiry      ChannelGuardTripKind = "expiry"
+	ChannelGuardTripBudget      ChannelGuardTripKind = "budget"
+	ChannelGuardTripQuota       ChannelGuardTripKind = "quota"
+	ChannelGuardTripLedgerError ChannelGuardTripKind = "ledger_error"
 )
 
 // ChannelBudgetLedger 持久化记录受本地保守预算保护渠道的累计 Token 与费用账本。
@@ -36,7 +38,7 @@ type ChannelBudgetLedger struct {
 	AccumulatedCostMicros  int64  `json:"accumulated_cost_micros" gorm:"bigint;default:0"`
 	TrippedReason          string `json:"tripped_reason" gorm:"type:varchar(512);default:''"`
 	TrippedAt              int64  `json:"tripped_at" gorm:"bigint;default:0"`
-	UpdatedAt              int64  `json:"updated_at" gorm:"bigint;default:0"`
+	UpdatedAt              int64  `json:"updated_at" gorm:"bigint;default:0;autoUpdateTime:false"`
 }
 
 func (ChannelBudgetLedger) TableName() string {
@@ -151,6 +153,76 @@ func applyBudgetRowToState(state *channelBudgetState, row ChannelBudgetLedger) {
 	state.seeded = true
 }
 
+func resetBudgetStateLocked(state *channelBudgetState) {
+	state.seeded = false
+	state.currency = ""
+	state.totalPromptTokens = 0
+	state.totalCompletionTokens = 0
+	state.totalRequests = 0
+	state.estimatedFallbackCount = 0
+	state.accumulatedCostMicros = 0
+	state.trippedReason = ""
+	state.trippedAt = 0
+	state.updatedAt = 0
+	state.loggedTrip = false
+}
+
+func budgetLedgerSnapshotFromState(channelID int, state *channelBudgetState) ChannelBudgetLedger {
+	return ChannelBudgetLedger{
+		ChannelId:              channelID,
+		Currency:               state.currency,
+		TotalPromptTokens:      state.totalPromptTokens,
+		TotalCompletionTokens:  state.totalCompletionTokens,
+		TotalRequests:          state.totalRequests,
+		EstimatedFallbackCount: state.estimatedFallbackCount,
+		AccumulatedCostMicros:  state.accumulatedCostMicros,
+		TrippedReason:          state.trippedReason,
+		TrippedAt:              state.trippedAt,
+		UpdatedAt:              state.updatedAt,
+	}
+}
+
+func applyBudgetDeltaToStateLocked(
+	state *channelBudgetState,
+	channelName string,
+	setting kitdto.ChannelSettings,
+	currency string,
+	promptTokens int64,
+	completionTokens int64,
+	fallbackDelta int64,
+	deltaMicros int64,
+	thresholdMicros int64,
+	nowUnix int64,
+) (tripped bool, justTripped bool) {
+	state.currency = currency
+	state.totalPromptTokens += promptTokens
+	state.totalCompletionTokens += completionTokens
+	state.totalRequests++
+	state.estimatedFallbackCount += fallbackDelta
+	prevAccumulated := state.accumulatedCostMicros
+	state.accumulatedCostMicros += deltaMicros
+	state.updatedAt = nowUnix
+	state.seeded = true
+
+	wasTripped := thresholdMicros > 0 && prevAccumulated >= thresholdMicros
+	tripped = thresholdMicros > 0 && state.accumulatedCostMicros >= thresholdMicros
+	if tripped {
+		if !wasTripped || state.trippedAt == 0 {
+			state.trippedAt = nowUnix
+			state.trippedReason = formatBudgetTrippedReason(channelName, setting, state.accumulatedCostMicros)
+			justTripped = true
+		} else if state.trippedReason == "" {
+			state.trippedReason = formatBudgetTrippedReason(channelName, setting, state.accumulatedCostMicros)
+		}
+		state.loggedTrip = true
+	} else if state.trippedAt != 0 || state.trippedReason != "" || state.loggedTrip {
+		state.trippedAt = 0
+		state.trippedReason = ""
+		state.loggedTrip = false
+	}
+	return tripped, justTripped
+}
+
 func budgetThresholdMicros(threshold float64) int64 {
 	if threshold <= 0 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
 		return 0
@@ -218,19 +290,29 @@ func CheckChannelGuard(ch *Channel) (bool, string, ChannelGuardTripKind) {
 		thresholdMicros := budgetThresholdMicros(setting.BudgetStopThreshold)
 		state := getOrCreateChannelBudgetState(ch.Id)
 		state.mu.Lock()
+		seedOK := true
 		if !state.seeded {
 			if row, ok := seedChannelBudgetStateFromDB(ch.Id); ok {
 				applyBudgetRowToState(state, row)
+			} else {
+				seedOK = false
 			}
 		}
 		accumulatedMicros := state.accumulatedCostMicros
 		trippedReason := state.trippedReason
-		tripped := thresholdMicros > 0 && accumulatedMicros >= thresholdMicros
+		tripped := seedOK && thresholdMicros > 0 && accumulatedMicros >= thresholdMicros
 		alreadyLogged := state.loggedTrip
 		if tripped && !alreadyLogged {
 			state.loggedTrip = true
+		} else if seedOK && !tripped {
+			state.loggedTrip = false
 		}
 		state.mu.Unlock()
+
+		if !seedOK {
+			reason := fmt.Sprintf("渠道「%s」预算账本读取失败，已临时拦截调用以防超支", ch.Name)
+			return true, reason, ChannelGuardTripLedgerError
+		}
 
 		if tripped {
 			if trippedReason == "" {
@@ -286,77 +368,162 @@ func RecordChannelConservativeBudgetUsage(
 	currency := setting.EffectiveBudgetCurrency()
 	thresholdMicros := budgetThresholdMicros(setting.BudgetStopThreshold)
 	nowUnix := channelQuotaNowFunc().Unix()
+	var fallbackDelta int64
+	if estimatedFallback {
+		fallbackDelta = 1
+	}
 
 	state := getOrCreateChannelBudgetState(channelID)
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
-	if !state.seeded {
-		if row, ok := seedChannelBudgetStateFromDB(channelID); ok {
-			applyBudgetRowToState(state, row)
-		}
+	if DB == nil {
+		tripped, justTripped := applyBudgetDeltaToStateLocked(
+			state, channelName, setting, currency,
+			promptTokens, completionTokens, fallbackDelta, deltaMicros, thresholdMicros, nowUnix,
+		)
+		row := budgetLedgerSnapshotFromState(channelID, state)
+		return &ChannelBudgetRecordResult{
+			Ledger:          row,
+			DeltaCostMicros: deltaMicros,
+			Tripped:         tripped,
+			JustTripped:     justTripped,
+			Reason:          state.trippedReason,
+		}, nil
 	}
 
-	state.currency = currency
-	state.totalPromptTokens += promptTokens
-	state.totalCompletionTokens += completionTokens
-	state.totalRequests++
-	if estimatedFallback {
-		state.estimatedFallbackCount++
-	}
-	state.accumulatedCostMicros += deltaMicros
-	state.updatedAt = nowUnix
-
-	tripped := thresholdMicros > 0 && state.accumulatedCostMicros >= thresholdMicros
-	justTripped := false
-	if tripped {
-		if state.trippedAt == 0 {
-			state.trippedAt = nowUnix
-			state.trippedReason = formatBudgetTrippedReason(channelName, setting, state.accumulatedCostMicros)
-			justTripped = true
-		} else if state.trippedReason == "" {
-			state.trippedReason = formatBudgetTrippedReason(channelName, setting, state.accumulatedCostMicros)
-		}
-		state.loggedTrip = true
-	}
-
-	row := ChannelBudgetLedger{
-		ChannelId:              channelID,
-		Currency:               state.currency,
-		TotalPromptTokens:      state.totalPromptTokens,
-		TotalCompletionTokens:  state.totalCompletionTokens,
-		TotalRequests:          state.totalRequests,
-		EstimatedFallbackCount: state.estimatedFallbackCount,
-		AccumulatedCostMicros:  state.accumulatedCostMicros,
-		TrippedReason:          state.trippedReason,
-		TrippedAt:              state.trippedAt,
-		UpdatedAt:              state.updatedAt,
-	}
-
+	var persisted ChannelBudgetLedger
+	var txTripped bool
+	var txJustTripped bool
 	var persistErr error
-	if DB != nil {
-		for attempt := 0; attempt < 3; attempt++ {
-			persistErr = DB.Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "channel_id"}},
-				UpdateAll: true,
-			}).Create(&row).Error
-			if persistErr == nil {
-				break
+	for attempt := 0; attempt < 3; attempt++ {
+		txTripped = false
+		txJustTripped = false
+		persistErr = DB.Transaction(func(tx *gorm.DB) error {
+			initRow := ChannelBudgetLedger{
+				ChannelId: channelID,
+				Currency:  currency,
+				UpdatedAt: nowUnix,
 			}
-			time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "channel_id"}},
+				DoNothing: true,
+			}).Create(&initRow).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&ChannelBudgetLedger{}).
+				Where("channel_id = ?", channelID).
+				Updates(map[string]any{
+					"currency":                 currency,
+					"total_prompt_tokens":      gorm.Expr("total_prompt_tokens + ?", promptTokens),
+					"total_completion_tokens":  gorm.Expr("total_completion_tokens + ?", completionTokens),
+					"total_requests":           gorm.Expr("total_requests + 1"),
+					"estimated_fallback_count": gorm.Expr("estimated_fallback_count + ?", fallbackDelta),
+					"accumulated_cost_micros":  gorm.Expr("accumulated_cost_micros + ?", deltaMicros),
+					"updated_at":               nowUnix,
+				}).Error; err != nil {
+				return err
+			}
+			var current ChannelBudgetLedger
+			if err := tx.Where("channel_id = ?", channelID).First(&current).Error; err != nil {
+				return err
+			}
+
+			prevAccumulated := current.AccumulatedCostMicros - deltaMicros
+			wasTripped := thresholdMicros > 0 && prevAccumulated >= thresholdMicros
+			txTripped = thresholdMicros > 0 && current.AccumulatedCostMicros >= thresholdMicros
+			if txTripped {
+				if !wasTripped || current.TrippedAt == 0 {
+					current.TrippedAt = nowUnix
+					current.TrippedReason = formatBudgetTrippedReason(channelName, setting, current.AccumulatedCostMicros)
+					txJustTripped = true
+					if err := tx.Model(&ChannelBudgetLedger{}).Where("channel_id = ?", channelID).Updates(map[string]any{
+						"tripped_at":     current.TrippedAt,
+						"tripped_reason": current.TrippedReason,
+					}).Error; err != nil {
+						return err
+					}
+				} else if current.TrippedReason == "" {
+					current.TrippedReason = formatBudgetTrippedReason(channelName, setting, current.AccumulatedCostMicros)
+					if err := tx.Model(&ChannelBudgetLedger{}).Where("channel_id = ?", channelID).Updates(map[string]any{
+						"tripped_reason": current.TrippedReason,
+					}).Error; err != nil {
+						return err
+					}
+				}
+			} else if current.TrippedAt != 0 || current.TrippedReason != "" {
+				current.TrippedAt = 0
+				current.TrippedReason = ""
+				if err := tx.Model(&ChannelBudgetLedger{}).Where("channel_id = ?", channelID).Updates(map[string]any{
+					"tripped_at":     0,
+					"tripped_reason": "",
+				}).Error; err != nil {
+					return err
+				}
+			}
+
+			persisted = current
+			return nil
+		})
+		if persistErr == nil {
+			break
 		}
-		if persistErr != nil {
-			common.SysError(fmt.Sprintf("channel #%d failed to persist budget ledger: %v", channelID, persistErr))
-		}
+		time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
 	}
+
+	if persistErr != nil {
+		common.SysError(fmt.Sprintf("channel #%d failed to persist budget ledger: %v", channelID, persistErr))
+		if state.seeded {
+			tripped, justTripped := applyBudgetDeltaToStateLocked(
+				state, channelName, setting, currency,
+				promptTokens, completionTokens, fallbackDelta, deltaMicros, thresholdMicros, nowUnix,
+			)
+			row := budgetLedgerSnapshotFromState(channelID, state)
+			return &ChannelBudgetRecordResult{
+				Ledger:          row,
+				DeltaCostMicros: deltaMicros,
+				Tripped:         tripped,
+				JustTripped:     justTripped,
+				Reason:          state.trippedReason,
+			}, persistErr
+		}
+		tripped := thresholdMicros > 0 && deltaMicros >= thresholdMicros
+		var reason string
+		var trippedAt int64
+		if tripped {
+			trippedAt = nowUnix
+			reason = formatBudgetTrippedReason(channelName, setting, deltaMicros)
+		}
+		return &ChannelBudgetRecordResult{
+			Ledger: ChannelBudgetLedger{
+				ChannelId:              channelID,
+				Currency:               currency,
+				TotalPromptTokens:      promptTokens,
+				TotalCompletionTokens:  completionTokens,
+				TotalRequests:          1,
+				EstimatedFallbackCount: fallbackDelta,
+				AccumulatedCostMicros:  deltaMicros,
+				TrippedReason:          reason,
+				TrippedAt:              trippedAt,
+				UpdatedAt:              nowUnix,
+			},
+			DeltaCostMicros: deltaMicros,
+			Tripped:         tripped,
+			JustTripped:     tripped,
+			Reason:          reason,
+		}, persistErr
+	}
+
+	applyBudgetRowToState(state, persisted)
+	state.loggedTrip = txTripped
 
 	return &ChannelBudgetRecordResult{
-		Ledger:          row,
+		Ledger:          persisted,
 		DeltaCostMicros: deltaMicros,
-		Tripped:         tripped,
-		JustTripped:     justTripped,
-		Reason:          state.trippedReason,
-	}, persistErr
+		Tripped:         txTripped,
+		JustTripped:     txJustTripped,
+		Reason:          persisted.TrippedReason,
+	}, nil
 }
 
 // GetChannelBudgetLedger 读取指定渠道最新的持久化账本快照。
@@ -409,14 +576,41 @@ func ListActiveGuardedChannels() ([]*Channel, error) {
 	return channels, nil
 }
 
-// InvalidateChannelBudgetLedgerState 在渠道配置或状态变更时清理内存账本快照与通知去重标记。
+// InvalidateChannelBudgetLedgerState 在渠道配置或状态变更时重置内存账本快照与通知去重标记。
+// 在状态互斥锁内重置字段而非删除 map 项，确保并发写账本与失效不会分裂为两把锁。
 func InvalidateChannelBudgetLedgerState(channelID int) {
 	if channelID <= 0 {
 		return
 	}
-	channelBudgetStates.Delete(channelID)
+	if existing, ok := channelBudgetStates.Load(channelID); ok {
+		state := existing.(*channelBudgetState)
+		state.mu.Lock()
+		resetBudgetStateLocked(state)
+		state.mu.Unlock()
+	}
 	channelGuardTripNotified.Delete(fmt.Sprintf("%d:%s", channelID, ChannelGuardTripExpiry))
 	channelGuardTripNotified.Delete(fmt.Sprintf("%d:%s", channelID, ChannelGuardTripBudget))
+}
+
+func deleteChannelBudgetLedgerForChannel(channelID int) error {
+	if channelID <= 0 {
+		return nil
+	}
+	state := getOrCreateChannelBudgetState(channelID)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	var err error
+	if DB != nil {
+		err = DB.Where("channel_id = ?", channelID).Delete(&ChannelBudgetLedger{}).Error
+		if err != nil && isMissingTableError(err) {
+			err = nil
+		}
+	}
+	resetBudgetStateLocked(state)
+	channelGuardTripNotified.Delete(fmt.Sprintf("%d:%s", channelID, ChannelGuardTripExpiry))
+	channelGuardTripNotified.Delete(fmt.Sprintf("%d:%s", channelID, ChannelGuardTripBudget))
+	return err
 }
 
 // ResetAllChannelBudgetLedgerStates 清空全部渠道预算账本内存缓存与通知回调去重状态（供测试隔离使用）。

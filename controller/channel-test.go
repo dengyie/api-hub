@@ -606,6 +606,11 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 			newAPIError: types.NewOpenAIError(usageErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError),
 		}
 	}
+	if usageA == nil {
+		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+	}
+	service.RecordChannelBudgetForUsage(c, info, usage)
+
 	result := w.Result()
 	respBody, err := readTestResponseBody(result.Body, isStream)
 	if err != nil {

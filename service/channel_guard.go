@@ -92,15 +92,21 @@ func DisableChannelForGuard(channelID int, channelName string, kind model.Channe
 func conservativeTokensForChannelBudget(
 	ctx *gin.Context,
 	relayInfo *relaycommon.RelayInfo,
-	originUsage *dto.Usage,
+	usage *dto.Usage,
 	summary textQuotaSummary,
 ) (promptTokens int64, completionTokens int64, estimatedFallback bool) {
-	localEstimated := originUsage == nil ||
+	normalizedUsage := effectiveBillingUsage(usage)
+	localEstimated := normalizedUsage == nil ||
 		(ctx != nil && common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens)) ||
-		(originUsage.PromptTokens == 0 && originUsage.CompletionTokens == 0)
+		(usage != nil && usage.BillingUsage != nil && usage.BillingUsage.Estimated) ||
+		(normalizedUsage.BillingUsage != nil && normalizedUsage.BillingUsage.Estimated) ||
+		(normalizedUsage.PromptTokens == 0 && normalizedUsage.CompletionTokens == 0)
 
 	if localEstimated {
 		basePrompt := summary.PromptTokens
+		if normalizedUsage != nil && normalizedUsage.PromptTokens > basePrompt {
+			basePrompt = normalizedUsage.PromptTokens
+		}
 		if relayInfo != nil && relayInfo.GetEstimatePromptTokens() > basePrompt {
 			basePrompt = relayInfo.GetEstimatePromptTokens()
 		}
@@ -108,6 +114,9 @@ func conservativeTokensForChannelBudget(
 			basePrompt = 1
 		}
 		baseComp := max(summary.CompletionTokens, 0)
+		if normalizedUsage != nil && normalizedUsage.CompletionTokens > baseComp {
+			baseComp = normalizedUsage.CompletionTokens
+		}
 		promptTokens = int64(math.Ceil(float64(basePrompt) * channelGuardFallbackFactor))
 		completionTokens = int64(math.Ceil(float64(baseComp) * channelGuardFallbackFactor))
 		return promptTokens, completionTokens, true
@@ -115,12 +124,12 @@ func conservativeTokensForChannelBudget(
 
 	// 保守计量：严禁应用任何缓存命中折扣；所有输入 Token（含缓存读/写）全额按无缓存高峰单价累计。
 	if summary.IsClaudeUsageSemantic {
-		promptTokens = int64(originUsage.PromptTokens + originUsage.PromptTokensDetails.CachedTokens + originUsage.PromptTokensDetails.CacheCreationTokensTotal())
+		promptTokens = int64(normalizedUsage.PromptTokens + normalizedUsage.PromptTokensDetails.CachedTokens + normalizedUsage.PromptTokensDetails.CacheCreationTokensTotal())
 	} else {
-		cachedAndCreation := originUsage.PromptTokensDetails.CachedTokens + originUsage.PromptTokensDetails.CacheCreationTokensTotal()
-		promptTokens = int64(max(originUsage.PromptTokens, cachedAndCreation))
+		cachedAndCreation := normalizedUsage.PromptTokensDetails.CachedTokens + normalizedUsage.PromptTokensDetails.CacheCreationTokensTotal()
+		promptTokens = int64(max(normalizedUsage.PromptTokens, cachedAndCreation))
 	}
-	completionTokens = int64(max(originUsage.CompletionTokens, originUsage.CompletionTokenDetails.ReasoningTokens))
+	completionTokens = int64(max(normalizedUsage.CompletionTokens, normalizedUsage.CompletionTokenDetails.ReasoningTokens))
 	if promptTokens < 0 {
 		promptTokens = 0
 	}
@@ -130,14 +139,37 @@ func conservativeTokensForChannelBudget(
 	return promptTokens, completionTokens, false
 }
 
+// RecordChannelBudgetForUsage 为不走 PostTextConsumeQuota 的调用路径（如渠道测活）提供统一的保守预算记账入口。
+func RecordChannelBudgetForUsage(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage) {
+	if relayInfo == nil || relayInfo.ChannelId <= 0 || !relayInfo.ChannelSetting.HasConservativeBudgetCap() {
+		return
+	}
+	billingUsage := effectiveBillingUsage(usage)
+	summary := textQuotaSummary{
+		UsageSemantic: usageSemanticFromUsage(relayInfo, billingUsage),
+	}
+	summary.IsClaudeUsageSemantic = summary.UsageSemantic == "anthropic"
+	if billingUsage != nil {
+		summary.PromptTokens = billingUsage.PromptTokens
+		summary.CompletionTokens = billingUsage.CompletionTokens
+		summary.TotalTokens = billingUsage.PromptTokens + billingUsage.CompletionTokens
+		summary.CacheTokens = billingUsage.PromptTokensDetails.CachedTokens
+		summary.CacheCreationTokens = billingUsage.PromptTokensDetails.CacheCreationTokensTotal()
+	} else {
+		summary.PromptTokens = relayInfo.GetEstimatePromptTokens()
+		summary.TotalTokens = summary.PromptTokens
+	}
+	RecordChannelBudgetAfterConsume(ctx, relayInfo, billingUsage, summary)
+}
+
 // RecordChannelBudgetAfterConsume 在每次文本请求结算后，针对配置了保守预算熔断的渠道累加费用并持久化账本；
 // 若达到或超过熔断阈值，立即同步执行停用保护。
-func RecordChannelBudgetAfterConsume(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, originUsage *dto.Usage, summary textQuotaSummary) {
+func RecordChannelBudgetAfterConsume(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, summary textQuotaSummary) {
 	if relayInfo == nil || relayInfo.ChannelId <= 0 || !relayInfo.ChannelSetting.HasConservativeBudgetCap() {
 		return
 	}
 
-	promptTokens, completionTokens, estimatedFallback := conservativeTokensForChannelBudget(ctx, relayInfo, originUsage, summary)
+	promptTokens, completionTokens, estimatedFallback := conservativeTokensForChannelBudget(ctx, relayInfo, usage, summary)
 	res, err := model.RecordChannelConservativeBudgetUsage(
 		relayInfo.ChannelId,
 		relayInfo.ChannelName,
