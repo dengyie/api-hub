@@ -93,7 +93,10 @@ func TestPanelHiddenSettingKeysAreRealFields(t *testing.T) {
 func settingKeyExistsInJSON(key string) bool {
 	s := dto.ChannelSettings{ReasoningAsContent: true, ForceFormat: true, ThinkingToContent: true,
 		PassThroughBodyEnabled: true, ResponsesWebSocketEnabled: true, SystemPromptOverride: true,
-		ThinkTagToReasoning: true, DisableReasoningCoalesce: true}
+		ThinkTagToReasoning: true, DisableReasoningCoalesce: true,
+		ExpiresAt: "2027-01-12T23:59:59+08:00", BudgetCurrency: "CNY",
+		BudgetCapTotal: 30, BudgetStopThreshold: 28,
+		BudgetInputPricePerMillion: 2, BudgetOutputPricePerMillion: 8}
 	b, err := common.Marshal(s)
 	if err != nil {
 		return false

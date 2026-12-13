@@ -838,3 +838,80 @@ func TestChannelSettingsQuotaLimitsJSONRoundTripAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestChannelSettingsBudgetAndExpiryRoundTripAndValidation(t *testing.T) {
+	encoded, err := json.Marshal(ChannelSettings{})
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), "expires_at")
+	assert.NotContains(t, string(encoded), "budget_currency")
+	assert.NotContains(t, string(encoded), "budget_cap_total")
+	assert.NotContains(t, string(encoded), "budget_stop_threshold")
+	assert.NotContains(t, string(encoded), "budget_input_price_per_million")
+	assert.NotContains(t, string(encoded), "budget_output_price_per_million")
+
+	configured := ChannelSettings{
+		ExpiresAt:                   "2027-01-12T23:59:59+08:00",
+		BudgetCurrency:              "cny",
+		BudgetCapTotal:              30,
+		BudgetStopThreshold:         28,
+		BudgetInputPricePerMillion:  2,
+		BudgetOutputPricePerMillion: 8,
+	}
+	encoded, err = json.Marshal(configured)
+	require.NoError(t, err)
+
+	var decoded ChannelSettings
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	assert.Equal(t, "2027-01-12T23:59:59+08:00", decoded.ExpiresAt)
+	assert.Equal(t, "CNY", decoded.EffectiveBudgetCurrency())
+	assert.Equal(t, 30.0, decoded.EffectiveBudgetCapTotal())
+	assert.True(t, decoded.HasConservativeBudgetCap())
+
+	ts, hasExpiry, err := decoded.ParsedExpiresAt()
+	require.NoError(t, err)
+	assert.True(t, hasExpiry)
+	assert.Equal(t, int64(1799769599), ts.Unix())
+
+	assert.Equal(t, "CNY", (ChannelSettings{}).EffectiveBudgetCurrency())
+	assert.Equal(t, 28.0, (ChannelSettings{BudgetStopThreshold: 28}).EffectiveBudgetCapTotal())
+
+	require.NoError(t, (*ChannelSettings)(nil).ValidateBudgetAndExpiry())
+	require.NoError(t, (&ChannelSettings{}).ValidateBudgetAndExpiry())
+	require.NoError(t, configured.ValidateBudgetAndExpiry())
+
+	invalid := map[string]ChannelSettings{
+		"bad expires_at": {
+			ExpiresAt: "2027-01-12 23:59:59",
+		},
+		"long currency": {
+			BudgetCurrency: "12345678901234567",
+		},
+		"negative stop": {
+			BudgetStopThreshold:        -1,
+			BudgetInputPricePerMillion: 2,
+		},
+		"nan cap": {
+			BudgetCapTotal: math.NaN(),
+		},
+		"inf price": {
+			BudgetOutputPricePerMillion: math.Inf(1),
+		},
+		"overflow amount": {
+			BudgetCapTotal: MaxChannelBudgetAmount + 1,
+		},
+		"stop without prices": {
+			BudgetStopThreshold: 28,
+		},
+		"stop exceeds cap": {
+			BudgetCapTotal:             20,
+			BudgetStopThreshold:        28,
+			BudgetInputPricePerMillion: 2,
+		},
+	}
+	for name, setting := range invalid {
+		t.Run(name, func(t *testing.T) {
+			s := setting
+			require.Error(t, s.ValidateBudgetAndExpiry())
+		})
+	}
+}

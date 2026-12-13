@@ -420,6 +420,7 @@ func migrateDB() error {
 		&UserAccessToken{},
 		&ParamStripRule{},
 		&InviteCode{},
+		&ChannelBudgetLedger{},
 	)
 	if err != nil {
 		return err

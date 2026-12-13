@@ -322,6 +322,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		}
 		simpleResponse.Usage = *fallbackUsage
 		usageModified = true
+		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 	}
 
 	if ShouldApplyReasoningAsContent(info) {

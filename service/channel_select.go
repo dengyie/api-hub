@@ -608,7 +608,16 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if err != nil {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusBadRequest, i18n.MsgDistributorInvalidChannelId)
 		}
-		if channel.Status != common.ChannelStatusEnabled || model.IsChannelQuotaExhausted(channel) {
+		if blocked, reason, kind := model.CheckChannelGuard(channel); blocked {
+			if pin.Source == dto.PinSourceOriginTask {
+				return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
+			}
+			if (kind == model.ChannelGuardTripExpiry || kind == model.ChannelGuardTripBudget) && reason != "" {
+				return nil, "", &ChannelSelectError{StatusCode: http.StatusForbidden, Message: reason}
+			}
+			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
+		}
+		if channel.Status != common.ChannelStatusEnabled {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
 		}
 		if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {

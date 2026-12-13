@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dengyie/apihub/relaykit/types"
 )
@@ -27,6 +28,12 @@ var PanelHiddenSettingKeys = []string{
 	"reasoning_as_content",
 	"think_tag_to_reasoning",
 	"disable_reasoning_coalesce",
+	"expires_at",
+	"budget_currency",
+	"budget_cap_total",
+	"budget_stop_threshold",
+	"budget_input_price_per_million",
+	"budget_output_price_per_million",
 }
 
 type ChannelSettings struct {
@@ -117,6 +124,19 @@ type ChannelSettings struct {
 	MonthlyQuotaUSD float64 `json:"monthly_quota_usd,omitempty"`
 	// QuotaResetDay 月度额度重置日（UTC 每月 1~28 日 00:00:00）。0 或未配置默认按 1 日重置。
 	QuotaResetDay int `json:"quota_reset_day,omitempty"`
+	// ExpiresAt 渠道到期自动停用时间（RFC3339 格式，例如 "2027-01-12T23:59:59+08:00"）。
+	// 超过该时间后拒绝再路由、测活与请求调用并自动停用。
+	ExpiresAt string `json:"expires_at,omitempty"`
+	// BudgetCurrency 本地保守预算账本的记账币种（默认 "CNY"）。
+	BudgetCurrency string `json:"budget_currency,omitempty"`
+	// BudgetCapTotal 总预算金额（例如 30.0 元），用于账本展示与剩余总预算计算。
+	BudgetCapTotal float64 `json:"budget_cap_total,omitempty"`
+	// BudgetStopThreshold 本地保守预算熔断阈值（例如 28.0 元）。累计估算费用 >= 该值时立即熔断停用。
+	BudgetStopThreshold float64 `json:"budget_stop_threshold,omitempty"`
+	// BudgetInputPricePerMillion 输入 Token 保守单价（单位：BudgetCurrency / 百万 Tokens，无缓存折扣）。
+	BudgetInputPricePerMillion float64 `json:"budget_input_price_per_million,omitempty"`
+	// BudgetOutputPricePerMillion 输出 Token 保守单价（单位：BudgetCurrency / 百万 Tokens）。
+	BudgetOutputPricePerMillion float64 `json:"budget_output_price_per_million,omitempty"`
 }
 
 // 渠道级额度硬上限的合法区间。0 表示不限制（QuotaResetDay 为 0 表示默认每月 1 日）。
@@ -159,6 +179,89 @@ func (s *ChannelSettings) ValidateQuotaLimits() error {
 			"quota_reset_day must be between %d and %d (0 means default day 1), got %d",
 			MinChannelQuotaResetDay, MaxChannelQuotaResetDay, s.QuotaResetDay,
 		)
+	}
+	return nil
+}
+
+const (
+	MaxChannelBudgetAmount      = 1_000_000_000.0
+	MaxChannelBudgetCurrencyLen = 16
+	DefaultChannelBudgetCurrency = "CNY"
+)
+
+// ParsedExpiresAt 解析渠道到期自动停用时间（RFC3339）。空字符串返回 (zero, false, nil)。
+func (s ChannelSettings) ParsedExpiresAt() (time.Time, bool, error) {
+	raw := strings.TrimSpace(s.ExpiresAt)
+	if raw == "" {
+		return time.Time{}, false, nil
+	}
+	parsed, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, true, fmt.Errorf("expires_at must be valid RFC3339 timestamp: %w", err)
+	}
+	return parsed, true, nil
+}
+
+// HasConservativeBudgetCap 返回该渠道是否配置了本地保守预算熔断阈值。
+func (s ChannelSettings) HasConservativeBudgetCap() bool {
+	return s.BudgetStopThreshold > 0
+}
+
+// EffectiveBudgetCurrency 返回规范化后的预算币种（默认 CNY）。
+func (s ChannelSettings) EffectiveBudgetCurrency() string {
+	currency := strings.ToUpper(strings.TrimSpace(s.BudgetCurrency))
+	if currency == "" {
+		return DefaultChannelBudgetCurrency
+	}
+	return currency
+}
+
+// EffectiveBudgetCapTotal 返回用于计算总剩余预算的上限（未设 budget_cap_total 时回退到 budget_stop_threshold）。
+func (s ChannelSettings) EffectiveBudgetCapTotal() float64 {
+	if s.BudgetCapTotal > 0 {
+		return s.BudgetCapTotal
+	}
+	return s.BudgetStopThreshold
+}
+
+// ValidateBudgetAndExpiry 校验渠道到期时间与本地保守预算熔断参数。
+func (s *ChannelSettings) ValidateBudgetAndExpiry() error {
+	if s == nil {
+		return nil
+	}
+	if _, _, err := s.ParsedExpiresAt(); err != nil {
+		return err
+	}
+	currency := strings.TrimSpace(s.BudgetCurrency)
+	if len(currency) > MaxChannelBudgetCurrencyLen {
+		return fmt.Errorf("budget_currency must be at most %d characters", MaxChannelBudgetCurrencyLen)
+	}
+	checkAmount := func(name string, value float64) error {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return fmt.Errorf("%s must be a finite number", name)
+		}
+		if value < 0 || value > MaxChannelBudgetAmount {
+			return fmt.Errorf("%s must be between 0 and %.0f, got %v", name, MaxChannelBudgetAmount, value)
+		}
+		return nil
+	}
+	if err := checkAmount("budget_cap_total", s.BudgetCapTotal); err != nil {
+		return err
+	}
+	if err := checkAmount("budget_stop_threshold", s.BudgetStopThreshold); err != nil {
+		return err
+	}
+	if err := checkAmount("budget_input_price_per_million", s.BudgetInputPricePerMillion); err != nil {
+		return err
+	}
+	if err := checkAmount("budget_output_price_per_million", s.BudgetOutputPricePerMillion); err != nil {
+		return err
+	}
+	if s.BudgetStopThreshold > 0 && s.BudgetInputPricePerMillion <= 0 && s.BudgetOutputPricePerMillion <= 0 {
+		return fmt.Errorf("budget_input_price_per_million or budget_output_price_per_million must be > 0 when budget_stop_threshold is set")
+	}
+	if s.BudgetCapTotal > 0 && s.BudgetStopThreshold > s.BudgetCapTotal {
+		return fmt.Errorf("budget_stop_threshold (%v) cannot exceed budget_cap_total (%v)", s.BudgetStopThreshold, s.BudgetCapTotal)
 	}
 	return nil
 }

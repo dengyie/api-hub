@@ -197,6 +197,14 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 			localErr: fmt.Errorf("%s channel test is not supported", channelTypeName),
 		}
 	}
+	if blocked, reason, _ := model.CheckChannelGuard(channel); blocked {
+		if strings.TrimSpace(reason) == "" {
+			reason = "channel guard blocked test request"
+		}
+		return testResult{
+			localErr: errors.New(reason),
+		}
+	}
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 
@@ -1354,6 +1362,9 @@ func selectChannelsForAutomaticTest(channels []*model.Channel, mode string) []*m
 	selected := make([]*model.Channel, 0, len(channels))
 	for _, channel := range channels {
 		if channel.Status == common.ChannelStatusManuallyDisabled {
+			continue
+		}
+		if blocked, _, _ := model.CheckChannelGuard(channel); blocked {
 			continue
 		}
 		if mode == operation_setting.ChannelTestModeAutoBanOnly && !channel.GetAutoBan() {

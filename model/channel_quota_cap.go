@@ -101,13 +101,18 @@ func seedChannelMonthlyUsedFromDB(channelID int, periodStart, nextPeriodStart in
 	return sum
 }
 
-// IsChannelQuotaExhausted 判断渠道是否已触达累计总额度硬上限（max_quota_usd）或当前账单月
-// 硬上限（monthly_quota_usd）。未配置任一上限的渠道走无锁快路径直接返回 false。
+// IsChannelQuotaExhausted 判断渠道是否已触达累计总额度硬上限（max_quota_usd）、当前账单月
+// 硬上限（monthly_quota_usd）、有效期截止时间（expires_at）或本地保守预算熔断阈值
+// （budget_stop_threshold）。未配置任一限制的渠道走无锁快路径直接返回 false。
 func IsChannelQuotaExhausted(ch *Channel) bool {
+	blocked, _, _ := CheckChannelGuard(ch)
+	return blocked
+}
+
+func isChannelUSDQuotaExhausted(ch *Channel, setting kitdto.ChannelSettings) bool {
 	if ch == nil {
 		return false
 	}
-	setting := cachedChannelSetting(ch)
 	if setting.MaxQuotaUSD <= 0 && setting.MonthlyQuotaUSD <= 0 {
 		return false
 	}
@@ -201,6 +206,7 @@ func InvalidateChannelQuotaCapState(channelID int) {
 		return
 	}
 	channelQuotaStates.Delete(channelID)
+	InvalidateChannelBudgetLedgerState(channelID)
 }
 
 // ResetAllChannelQuotaCapStates 清空全部渠道额度状态缓存（供测试隔离使用）。
@@ -209,4 +215,5 @@ func ResetAllChannelQuotaCapStates() {
 		channelQuotaStates.Delete(key)
 		return true
 	})
+	ResetAllChannelBudgetLedgerStates()
 }
