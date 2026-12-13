@@ -747,3 +747,37 @@ func TestProductionFixes_20261213_Round2(t *testing.T) {
 		assert.False(t, IsUpstreamMaxTokensTooLarge(ch90Full))
 	})
 }
+
+func TestProductionFixes_20261213_Round3(t *testing.T) {
+	t.Run("#154 retry summary wrapper must not learn max_completion_tokens or match MaxTokensTooLarge", func(t *testing.T) {
+		for _, wrapped := range []*types.NewAPIError{
+			newTextError("重试渠道均失败（共 3 次尝试）: max_completion_tokens is too large: 65536. This model supports at most 4096 completion tokens.", http.StatusBadRequest),
+			newTextError("重试渠道均失败（共 3 次尝试）: max_completion_tokens is too large: 65536. This model supports at most 4096 completion tokens.", http.StatusServiceUnavailable),
+			newTextError("All retry channels failed (3 attempts): max_tokens must be <= 4096", http.StatusBadRequest),
+		} {
+			limit, ok := ParseMaxCompletionTokensLimit(wrapped)
+			assert.False(t, ok, "wrapped retry summary must not learn max_tokens limit, got %d", limit)
+			assert.Zero(t, limit)
+			assert.False(t, IsUpstreamMaxTokensTooLarge(wrapped))
+			assert.True(t, IsRoutingExhaustedError(wrapped))
+			assert.True(t, IsUpstreamRelayError(wrapped))
+		}
+
+		direct := newTextError("max_completion_tokens is too large: 65536. This model supports at most 4096 completion tokens.", http.StatusBadRequest)
+		limit, ok := ParseMaxCompletionTokensLimit(direct)
+		assert.True(t, ok)
+		assert.Equal(t, uint(4096), limit)
+	})
+
+	t.Run("#154 retry summary wrapper must not classify inner model-unavailable text as ModelUnavailable", func(t *testing.T) {
+		for _, wrapped := range []*types.NewAPIError{
+			newTextError("重试渠道均失败（共 3 次尝试）: model not found", http.StatusBadRequest),
+			newTextError("重试渠道均失败（共 3 次尝试）: 模型不存在", http.StatusNotFound),
+			newTextError("All retry channels failed (3 attempts): model is disabled on this gateway", http.StatusBadRequest),
+		} {
+			assert.False(t, IsUpstreamModelUnavailableError(wrapped))
+			assert.True(t, IsRoutingExhaustedError(wrapped))
+			assert.True(t, IsUpstreamRelayError(wrapped))
+		}
+	})
+}

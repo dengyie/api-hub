@@ -1035,4 +1035,27 @@ func TestContextualReasoningHydrationOpaque400(t *testing.T) {
 		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "context_window_exceeded", Source: "loadbalancer"}, decision.PolicyDecision)
 		assert.Equal(t, BreakerNone, decision.BreakerEffect)
 	})
+
+	t.Run("#154 wrapped max_completion_tokens and model not found route to upstream_relay_error + BreakerRelay", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		wrappedLimit := types.NewErrorWithStatusCode(
+			errors.New("重试渠道均失败（共 3 次尝试）: max_completion_tokens is too large: 65536. This model supports at most 4096 completion tokens."),
+			types.ErrorCodeBadResponseBody,
+			http.StatusBadRequest,
+		)
+		dLimit := EvaluateRelayFailure(c, wrappedLimit, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}, dLimit.PolicyDecision)
+		assert.Equal(t, BreakerRelay, dLimit.BreakerEffect)
+		assert.Zero(t, dLimit.LearnedLimit)
+
+		for _, wrappedModel := range []*types.NewAPIError{
+			types.NewErrorWithStatusCode(errors.New("重试渠道均失败（共 3 次尝试）: model not found"), types.ErrorCodeBadResponseBody, http.StatusBadRequest),
+			types.NewErrorWithStatusCode(errors.New("重试渠道均失败（共 3 次尝试）: 模型不存在"), types.ErrorCodeBadResponseBody, http.StatusNotFound),
+			types.NewErrorWithStatusCode(errors.New("重试渠道均失败（共 3 次尝试）: model not found"), types.ErrorCodeBadResponseBody, http.StatusServiceUnavailable),
+		} {
+			dModel := EvaluateRelayFailure(c, wrappedModel, 2)
+			assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}, dModel.PolicyDecision)
+			assert.Equal(t, BreakerRelay, dModel.BreakerEffect)
+		}
+	})
 }

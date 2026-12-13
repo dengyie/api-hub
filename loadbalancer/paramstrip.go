@@ -117,6 +117,9 @@ func ParseMaxCompletionTokensLimit(err *types.NewAPIError) (uint, bool) {
 		return 0, false
 	}
 	msg := err.Error()
+	if isUpstreamRetrySummaryWrapper(strings.ToLower(msg)) {
+		return 0, false
+	}
 	for _, re := range maxTokensLimitPatterns {
 		m := re.FindStringSubmatch(msg)
 		if m == nil {

@@ -101,5 +101,124 @@ func TestParseSelfHealingQuotaReset(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("explicit UTC/GMT numeric offsets parse exact instant", func(t *testing.T) {
+		nowD := time.Date(2026, 12, 13, 8, 30, 0, 0, time.UTC)
+		cases := []struct {
+			name string
+			msg  string
+			want time.Time
+		}{
+			{
+				name: "dated UTC+8",
+				msg:  "Daily usage limit exceeded. It resets at 2026-12-14 00:00 UTC+8.",
+				want: time.Date(2026, 12, 13, 16, 0, 0, 0, time.UTC),
+			},
+			{
+				name: "dated GMT+8",
+				msg:  "It resets at 2026-12-14 00:00 GMT+8.",
+				want: time.Date(2026, 12, 13, 16, 0, 0, 0, time.UTC),
+			},
+			{
+				name: "dated UTC-5",
+				msg:  "It resets at 2026-12-14 00:00 UTC-5",
+				want: time.Date(2026, 12, 14, 5, 0, 0, 0, time.UTC),
+			},
+			{
+				name: "dated UTC+05:30",
+				msg:  "It resets at 2026-12-14 00:00 UTC+05:30.",
+				want: time.Date(2026, 12, 13, 18, 30, 0, 0, time.UTC),
+			},
+			{
+				name: "dated UTC-03:30",
+				msg:  "It resets at 2026-12-14 00:00 UTC-03:30.",
+				want: time.Date(2026, 12, 14, 3, 30, 0, 0, time.UTC),
+			},
+			{
+				name: "undated HH:MM UTC+8",
+				msg:  "Daily limit exhausted. It resets at 00:00 UTC+8.",
+				want: time.Date(2026, 12, 13, 16, 0, 0, 0, time.UTC),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := types.NewErrorWithStatusCode(errors.New(tc.msg), types.ErrorCodeBadResponseBody, http.StatusTooManyRequests)
+				got, ok := ParseSelfHealingQuotaReset(err, nowD)
+				if !ok {
+					t.Fatalf("expected parse ok for %q", tc.msg)
+				}
+				if !got.Equal(tc.want) {
+					t.Fatalf("got %v want %v", got.UTC(), tc.want.UTC())
+				}
+			})
+		}
+
+		// 2026-12-13 16:00 UTC+8 = 08:00 UTC，在 now=09:00 UTC 时已过期；若被 \b 截断成 UTC 则会误判成 16:00 UTC
+		pastErr := types.NewErrorWithStatusCode(errors.New("It resets at 2026-12-13 16:00 UTC+8."), types.ErrorCodeBadResponseBody, http.StatusTooManyRequests)
+		if got, ok := ParseSelfHealingQuotaReset(pastErr, time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)); ok {
+			t.Fatalf("expected false for past UTC+8 timestamp, got %v", got)
+		}
+	})
+
+	t.Run("malformed or unsupported offsets return false", func(t *testing.T) {
+		nowD := time.Date(2026, 12, 13, 8, 30, 0, 0, time.UTC)
+		cases := []string{
+			"It resets at 2026-12-14 00:00 UTC+99.",
+			"It resets at 2026-12-14 00:00 UTC+8:99.",
+			"It resets at 2026-12-14 00:00 UTC+14:30.",
+			"It resets at 2026-12-14 00:00 UTC-12:30.",
+			"It resets at 2026-12-14 00:00 Moscow+3.",
+			"It resets at 2026-12-14 00:00 UTC+8x.",
+			"It resets at 2026-12-14 00:00 UTC+.",
+			"It resets at 00:00 UTC+99.",
+		}
+		for _, msg := range cases {
+			err := types.NewErrorWithStatusCode(errors.New(msg), types.ErrorCodeBadResponseBody, http.StatusTooManyRequests)
+			if got, ok := ParseSelfHealingQuotaReset(err, nowD); ok {
+				t.Fatalf("expected false for %q, got %v", msg, got)
+			}
+		}
+	})
+
+	t.Run("midnight skew grace window and Chinese hour bounds", func(t *testing.T) {
+		nowSkewUTC := time.Date(2026, 12, 14, 0, 0, 5, 0, time.UTC)
+		errUTC := types.NewErrorWithStatusCode(errors.New("It resets at 00:00 UTC."), types.ErrorCodeBadResponseBody, http.StatusTooManyRequests)
+		got, ok := ParseSelfHealingQuotaReset(errUTC, nowSkewUTC)
+		if !ok || !got.Equal(nowSkewUTC.Add(2*time.Minute)) {
+			t.Fatalf("expected 2m skew grace within 5m after 00:00 UTC, got (%v, %v)", got, ok)
+		}
+
+		nowAfterGrace := time.Date(2026, 12, 14, 0, 6, 0, 0, time.UTC)
+		got, ok = ParseSelfHealingQuotaReset(errUTC, nowAfterGrace)
+		wantNextDay := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+		if !ok || !got.Equal(wantNextDay) {
+			t.Fatalf("expected next day after 5m grace, got (%v, %v)", got, ok)
+		}
+
+		sh := shanghaiLoc()
+		nowSkewCN := time.Date(2026, 12, 14, 0, 2, 0, 0, sh)
+		errSameDayCN := types.NewErrorWithStatusCode(errors.New("当前额度用完，凌晨0点自动重置"), types.ErrorCodeBadResponseBody, http.StatusForbidden)
+		got, ok = ParseSelfHealingQuotaReset(errSameDayCN, nowSkewCN)
+		if !ok || !got.Equal(nowSkewCN.Add(2*time.Minute)) {
+			t.Fatalf("expected 2m skew grace for same-day Chinese reset, got (%v, %v)", got, ok)
+		}
+
+		errTomorrowCN := types.NewErrorWithStatusCode(errors.New("当前额度用完，明天凌晨0点自动重置"), types.ErrorCodeBadResponseBody, http.StatusForbidden)
+		got, ok = ParseSelfHealingQuotaReset(errTomorrowCN, nowSkewCN)
+		wantTomorrowCN := time.Date(2026, 12, 15, 0, 0, 0, 0, sh)
+		if !ok || !got.Equal(wantTomorrowCN) {
+			t.Fatalf("explicit 明天 prefix must advance to tomorrow, got (%v, %v)", got, ok)
+		}
+
+		for _, invalidCN := range []string{
+			"当前额度用完，凌晨99点自动重置",
+			"当前额度用完，明天25点重置",
+		} {
+			errInv := types.NewErrorWithStatusCode(errors.New(invalidCN), types.ErrorCodeBadResponseBody, http.StatusForbidden)
+			if got, ok := ParseSelfHealingQuotaReset(errInv, nowSkewCN); ok {
+				t.Fatalf("expected false for invalid hour %q, got %v", invalidCN, got)
+			}
+		}
+	})
 }
 

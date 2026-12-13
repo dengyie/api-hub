@@ -927,6 +927,9 @@ func IsUpstreamMaxTokensTooLarge(err *types.NewAPIError) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
+	if isUpstreamRetrySummaryWrapper(msg) {
+		return false
+	}
 	if !strings.Contains(msg, "max_tokens") && !strings.Contains(msg, "max_completion_tokens") && !strings.Contains(msg, "max_output_tokens") {
 		return false
 	}
@@ -1207,6 +1210,10 @@ func IsUpstreamModelUnavailableError(err *types.NewAPIError) bool {
 	if IsResponsesAPINotSupportedError(err) || IsUpstreamRateLimitError(err) {
 		return false
 	}
+	msg := strings.ToLower(err.Error())
+	if isUpstreamRetrySummaryWrapper(msg) {
+		return false
+	}
 	// 网关侧临时不可用是本判据的子集（同样换渠道重试 + 按模型熔断），措辞只在
 	// IsUpstreamGatewayModelDisabled 维护一份，避免两份关键词表漂移。
 	if IsUpstreamGatewayModelDisabled(err) {
@@ -1217,7 +1224,6 @@ func IsUpstreamModelUnavailableError(err *types.NewAPIError) bool {
 			strings.EqualFold(relayErrorCodeString(err.RelayError), "model_not_found")) {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "模型不存在") ||
 		strings.Contains(msg, "模型不可用") ||
 		strings.Contains(msg, "model not found") ||
@@ -1325,8 +1331,7 @@ func IsRoutingExhaustedError(err *types.NewAPIError) bool {
 		strings.Contains(msg, "all_channels_disabled") ||
 		strings.Contains(msg, "all accounts are temporarily unavailable") ||
 		strings.Contains(msg, "temporarily unroutable") ||
-		strings.Contains(msg, "重试渠道均失败") ||
-		strings.Contains(msg, "all retry channels failed")
+		isUpstreamRetrySummaryWrapper(msg)
 }
 
 // BreakerScope 一次上游失效的熔断范围。
@@ -1441,10 +1446,10 @@ func ParseSelfHealingQuotaReset(err *types.NewAPIError, now time.Time) (time.Tim
 		return time.Time{}, false
 	}
 	msg := err.Error()
-	// 措辞 A0："resets at YYYY-MM-DD HH:MM UTC"（如 #42 2026-12-13 实测）。
+	// 措辞 A0："resets at YYYY-MM-DD HH:MM UTC" / "UTC+8"（如 #42 2026-12-13 实测）。
 	// 带具体日期时直接按对应日历解析，并校验合法性与 7 天合理窗口，不回落日循环分支。
 	if m := resetAtDatedRe.FindStringSubmatch(msg); m != nil {
-		loc, ok := resetCityTZ[strings.ToLower(m[3])]
+		loc, ok := parseResetTimezone(m[3])
 		if !ok {
 			return time.Time{}, false
 		}
@@ -1464,14 +1469,14 @@ func ParseSelfHealingQuotaReset(err *types.NewAPIError, now time.Time) (time.Tim
 		}
 		return target, true
 	}
-	// 措辞 A："resets at HH:MM <City> time" / "reset at HH:MM UTC" —— 城市名映射到 IANA 时区。
+	// 措辞 A："resets at HH:MM <City> time" / "reset at HH:MM UTC" / "UTC+8" —— 城市名或显式 UTC/GMT 偏移映射。
 	if m := resetAtRe.FindStringSubmatch(msg); m != nil {
-		if loc, ok := resetCityTZ[strings.ToLower(m[2])]; ok {
+		if loc, ok := parseResetTimezone(m[2]); ok {
 			var hour, minute int
 			if n, serr := fmt.Sscanf(m[1], "%d:%d", &hour, &minute); serr != nil || n != 2 || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
 				return time.Time{}, false
 			}
-			return nextDailyTime(now, loc, hour, minute), true
+			return nextDailyTime(now, loc, hour, minute, true), true
 		}
 		return time.Time{}, false
 	}
@@ -1479,21 +1484,77 @@ func ParseSelfHealingQuotaReset(err *types.NewAPIError, now time.Time) (time.Tim
 	if m := resetCNRe.FindStringSubmatch(msg); m != nil && strings.Contains(msg, "重置") {
 		hour := 0
 		if m[2] != "" {
-			fmt.Sscanf(m[2], "%d", &hour)
+			if n, serr := fmt.Sscanf(m[2], "%d", &hour); serr != nil || n != 1 || hour < 0 || hour > 23 {
+				return time.Time{}, false
+			}
 		}
-		return nextDailyTime(now, shanghaiLoc(), hour, 0), true
+		return nextDailyTime(now, shanghaiLoc(), hour, 0, m[1] == ""), true
 	}
 	return time.Time{}, false
 }
 
 var (
-	// "resets at 2026-12-13 16:00 UTC" / "resets at 2026-12-13 00:00 Shanghai time"
-	resetAtDatedRe = regexp.MustCompile(`(?i)resets?\s+at\s+(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})(?::\d{2})?\s+([A-Za-z]+)(?:\s+time)?\b`)
-	// "resets at 00:00 Moscow time" / "reset at 05:00 UTC" 等。
-	resetAtRe = regexp.MustCompile(`(?i)resets?\s+at\s+(\d{1,2}:\d{2})(?::\d{2})?\s+([A-Za-z]+)(?:\s+time)?\b`)
+	// "resets at 2026-12-13 16:00 UTC" / "resets at 2026-12-14 00:00 UTC+8" / "resets at 2026-12-13 00:00 Shanghai time"
+	resetAtDatedRe = regexp.MustCompile(`(?i)resets?\s+at\s+(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})(?::\d{2})?\s+([A-Za-z]+(?:[+-][0-9:]+)?)(?:\s+time)?(?:$|\s|[.,;!?'")\]}，。；！？）】])`)
+	// "resets at 00:00 Moscow time" / "reset at 05:00 UTC" / "resets at 00:00 UTC+8" 等。
+	resetAtRe = regexp.MustCompile(`(?i)resets?\s+at\s+(\d{1,2}:\d{2})(?::\d{2})?\s+([A-Za-z]+(?:[+-][0-9:]+)?)(?:\s+time)?(?:$|\s|[.,;!?'")\]}，。；！？）】])`)
 	// "明天凌晨0点自动重置" / "明天0点重置" / "凌晨3点自动重置"。
 	resetCNRe = regexp.MustCompile(`(明天|明日)?凌晨?(\d{1,2})?点[^。]{0,20}重置`)
 )
+
+// parseResetTimezone 解析配额重置文案里的时区 token（城市名、UTC/GMT 或显式 UTC/GMT±HH[:MM] 偏移）。
+// 对带偏移的写法仅放行 UTC/GMT 基础标识并严格校验 [-12:00, +14:00]，避免正则截断或非法偏移误落 UTC。
+func parseResetTimezone(token string) (*time.Location, bool) {
+	lower := strings.ToLower(strings.TrimSpace(token))
+	if lower == "" {
+		return nil, false
+	}
+	if loc, ok := resetCityTZ[lower]; ok {
+		return loc, true
+	}
+	signIdx := strings.IndexAny(lower, "+-")
+	if signIdx <= 0 {
+		return nil, false
+	}
+	base := lower[:signIdx]
+	if base != "utc" && base != "gmt" {
+		return nil, false
+	}
+	sign := 1
+	if lower[signIdx] == '-' {
+		sign = -1
+	}
+	off := lower[signIdx+1:]
+	if off == "" {
+		return nil, false
+	}
+	var hours, mins int
+	if hPart, mPart, hasColon := strings.Cut(off, ":"); hasColon {
+		if len(hPart) < 1 || len(hPart) > 2 || len(mPart) != 2 {
+			return nil, false
+		}
+		h, errH := strconv.Atoi(hPart)
+		m, errM := strconv.Atoi(mPart)
+		if errH != nil || errM != nil || h < 0 || m < 0 || m > 59 {
+			return nil, false
+		}
+		hours, mins = h, m
+	} else {
+		if len(off) < 1 || len(off) > 2 {
+			return nil, false
+		}
+		h, errH := strconv.Atoi(off)
+		if errH != nil || h < 0 {
+			return nil, false
+		}
+		hours = h
+	}
+	offsetSec := sign * (hours*3600 + mins*60)
+	if offsetSec < -12*3600 || offsetSec > 14*3600 {
+		return nil, false
+	}
+	return time.FixedZone(strings.ToUpper(lower), offsetSec), true
+}
 
 // resetCityTZ 错误文案里出现过的城市名 → IANA 时区。新上游出现新城市时在此登记。
 var resetCityTZ = map[string]*time.Location{
@@ -1521,13 +1582,16 @@ func mustLoc(name string) *time.Location {
 }
 
 // nextDailyTime 返回 loc 时区下 now 之后的下一个 daily hour:minute 时刻。
-// "明天凌晨0点" 类措辞（明天/明日前缀）至少加一天，避免深夜 23:5x 命中当天
-// 已过期的 0 点。
-func nextDailyTime(now time.Time, loc *time.Location, hour, minute int) time.Time {
+// 当 allowSkewGrace 为 true 且刚过重置时刻 5 分钟内（上游时钟微小偏差）时短避让 2 分钟，避免误睡 24 小时；
+// 带明确"明天/明日"前缀的文案传入 allowSkewGrace=false，直接顺延至次日。
+func nextDailyTime(now time.Time, loc *time.Location, hour, minute int, allowSkewGrace bool) time.Time {
 	local := now.In(loc)
 	end := time.Date(local.Year(), local.Month(), local.Day(), hour, minute, 0, 0, loc)
-	if !local.Before(end) {
-		end = end.Add(24 * time.Hour)
+	if local.Before(end) {
+		return end
 	}
-	return end
+	if allowSkewGrace && local.Before(end.Add(5*time.Minute)) {
+		return now.In(loc).Add(2 * time.Minute)
+	}
+	return end.Add(24 * time.Hour)
 }
