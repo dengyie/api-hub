@@ -340,3 +340,42 @@ func TestAutoDisableExcludesContextWindowExceededAndRetryDeadline(t *testing.T) 
 		assert.False(t, ShouldDisableChannelCorroborated(channelID, "gpt-6-astra", deadlineErr))
 	}
 }
+
+func TestProductionFixes_20261213_AutoDisableGuards(t *testing.T) {
+	newCorroborationFixture(t, 3)
+	const channelID = 9304
+	defer loadbalancer.ResetCorroborationForChannel(channelID)
+
+	neverDisableCases := []struct {
+		name string
+		err  *types.NewAPIError
+	}{
+		{
+			name: "#65/#125 ResourcePoolNoMatchingBinding",
+			err:  types.WithOpenAIError(types.OpenAIError{Code: "9", Message: "ResourcePoolNoMatchingBinding"}, http.StatusBadRequest),
+		},
+		{
+			name: "#515/#516 opaque unsupported or invalid field",
+			err:  types.WithOpenAIError(types.OpenAIError{Code: "invalid_request", Message: "The request contains an unsupported or invalid field"}, http.StatusBadRequest),
+		},
+		{
+			name: "#154 wrapped retry summary",
+			err:  types.WithOpenAIError(types.OpenAIError{Code: "get_channel_failed", Message: "重试渠道均失败（共 3 次尝试）: Unknown parameter: 'enable_thinking'."}, http.StatusBadRequest),
+		},
+	}
+	for _, tc := range neverDisableCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.False(t, classifyAutoDisable(channelID, tc.err).Disable)
+			for i := 0; i < 20; i++ {
+				assert.False(t, ShouldDisableChannelCorroborated(channelID, "deepseek-v4-flash", tc.err))
+			}
+		})
+	}
+
+	t.Run("#525 402 insufficient credit triggers keyword auto-disable", func(t *testing.T) {
+		err := types.NewErrorWithStatusCode(errString("insufficient credit"), types.ErrorCodeBadResponseBody, http.StatusPaymentRequired)
+		verdict := classifyAutoDisable(channelID, err)
+		assert.True(t, verdict.Disable)
+		assert.Equal(t, loadbalancer.CorroborationClassKeyword, verdict.Class)
+	})
+}

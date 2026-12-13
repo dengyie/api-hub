@@ -244,6 +244,10 @@ func classifyAutoDisable(channelId int, err *types.NewAPIError) autoDisableVerdi
 	if _, isParamErr := loadbalancer.IsParamNotSupportedError(err); isParamErr {
 		return autoDisableVerdict{}
 	}
+	// 上游未点名具体字段的 400 不兼容（#515/#516）：触发换渠道重试与模型级熔断即可，绝不永久摘除。
+	if loadbalancer.IsUpstreamOpaqueUnsupportedFieldError(err) {
+		return autoDisableVerdict{}
+	}
 	// 单渠道自定义会话轮数上限、上下文窗口上限或未明说上限的 max_tokens 超限：
 	// 渠道对其余短会话/小请求完全健康，不得纳入自动禁用计数。
 	if loadbalancer.IsUpstreamSessionTurnLimitError(err) || loadbalancer.IsUpstreamMaxTokensTooLarge(err) || loadbalancer.IsUpstreamContextWindowExceededError(err) {

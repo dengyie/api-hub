@@ -224,7 +224,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		holdingPrefix        = holdStructuralPrefix
 		prefixExpired        bool
 		deliveredFrames      atomic.Int64
+		stopChan             = make(chan bool, 3) // 增加缓冲区避免阻塞
+		stopOnce             sync.Once
 	)
+
+	stop := func() {
+		stopOnce.Do(func() {
+			close(stopChan)
+		})
+	}
 
 	// 首字超时检测：截止前未收到首字则中断上游连接。截止时刻与响应头闸门同源
 	// （见 FirstTokenDeadline），已花在等响应头上的时间自然计入。
@@ -241,17 +249,21 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				if resp.Body != nil {
 					_ = resp.Body.Close()
 				}
+				// 同步关停扫描与主循环，阻断 bufio.Scanner 缓冲区里已就绪或随关闭伴随
+				// 返回的尾部残帧继续往下游提交 200（#339 55s TTFT 超时并发交付截断流根因）。
+				stop()
 			})
 		})
 		defer ttftTimer.Stop()
 	}
-	markFirstByte := func() {
+	markFirstByte := func() bool {
 		lbFirstByteOnce.Do(func() {
 			if ttftTimer != nil {
 				ttftTimer.Stop()
 			}
 			lbHandle.MarkFirstByte()
 		})
+		return !lbTTFTSlow.Load()
 	}
 	defer func() {
 		// 流结束：上报跟踪。
@@ -290,21 +302,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
 
 	var (
-		stopChan                 = make(chan bool, 3) // 增加缓冲区避免阻塞
-		scanner, releaseScanner  = newPooledStreamScanner(resp.Body)
-		ticker                   = time.NewTicker(streamingTimeout)
-		pingTicker               *time.Ticker
-		writeMutex               sync.Mutex     // Mutex to protect concurrent writes
-		wg                       sync.WaitGroup // 用于等待所有 goroutine 退出
-		cleanupOnce              sync.Once
-		stopOnce                 sync.Once
+		scanner, releaseScanner = newPooledStreamScanner(resp.Body)
+		ticker                  = time.NewTicker(streamingTimeout)
+		pingTicker              *time.Ticker
+		writeMutex              sync.Mutex     // Mutex to protect concurrent writes
+		wg                      sync.WaitGroup // 用于等待所有 goroutine 退出
+		cleanupOnce             sync.Once
 	)
-
-	stop := func() {
-		stopOnce.Do(func() {
-			close(stopChan)
-		})
-	}
 
 	generalSettings := operation_setting.GetGeneralSetting()
 	pingEnabled := generalSettings.PingIntervalEnabled && !info.DisablePing
@@ -696,6 +700,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				return
 			default:
 			}
+			if lbTTFTSlow.Load() {
+				return
+			}
 
 			ticker.Reset(streamingTimeout)
 			raw := scanner.Bytes()
@@ -730,7 +737,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 
 			// 智能负载：首个有效数据/完成帧到达即标记首字（SSE 注释/心跳空帧不计入首字）
-			markFirstByte()
+			if !markFirstByte() {
+				return
+			}
 			if !strings.HasPrefix(data, "[DONE]") {
 				info.SetFirstResponseTime()
 				info.ReceivedResponseCount++

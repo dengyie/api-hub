@@ -620,3 +620,80 @@ func TestContextWindowExceeded_Issue90(t *testing.T) {
 		Message: "The input exceeds the model's context window",
 	}, http.StatusInternalServerError)))
 }
+
+// TestProductionFixes_20261213 覆盖 2026-12-13 全站断流日志复盘沉淀的四项分类根修：
+//   - #65/#125: HTTP 400 code=9 ResourcePoolNoMatchingBinding
+//   - #515/#516: HTTP 400 code=invalid_request "The request contains an unsupported or invalid field"
+//   - #525: HTTP 402 "insufficient credit"
+//   - #154: "重试渠道均失败（共 3 次尝试）: Unknown parameter: 'enable_thinking'." 包装文案
+func TestProductionFixes_20261213(t *testing.T) {
+	t.Run("#65/#125 ResourcePoolNoMatchingBinding", func(t *testing.T) {
+		err := types.WithOpenAIError(types.OpenAIError{
+			Code:    "9",
+			Message: "ResourcePoolNoMatchingBinding",
+		}, http.StatusBadRequest)
+		assert.True(t, IsUpstreamGatewayModelDisabled(err))
+		assert.True(t, IsUpstreamModelUnavailableError(err))
+		assert.True(t, IsUpstreamRelayError(err))
+		assert.False(t, IsUpstreamQuotaError(err))
+		param, ok := IsParamNotSupportedError(err)
+		assert.False(t, ok, "got unexpected param %q", param)
+	})
+
+	t.Run("#515/#516 opaque unsupported or invalid field", func(t *testing.T) {
+		opaque400 := types.WithOpenAIError(types.OpenAIError{
+			Code:    "invalid_request",
+			Message: "The request contains an unsupported or invalid field",
+		}, http.StatusBadRequest)
+		assert.True(t, IsUpstreamOpaqueUnsupportedFieldError(opaque400))
+		param, ok := IsParamNotSupportedError(opaque400)
+		assert.False(t, ok, "未点名字段不应进入参数裁剪学习，got %q", param)
+
+		// 非 400 不命中
+		opaque500 := types.WithOpenAIError(types.OpenAIError{
+			Code:    "invalid_request",
+			Message: "The request contains an unsupported or invalid field",
+		}, http.StatusInternalServerError)
+		assert.False(t, IsUpstreamOpaqueUnsupportedFieldError(opaque500))
+
+		// 明确点名字段的 400 仍由 paramstrip 接管，不进 opaque 分支
+		namedParam := newTextError("invalid parameter: temperature", http.StatusBadRequest)
+		assert.False(t, IsUpstreamOpaqueUnsupportedFieldError(namedParam))
+		p, pok := IsParamNotSupportedError(namedParam)
+		assert.True(t, pok)
+		assert.Equal(t, "temperature", p)
+	})
+
+	t.Run("#525 402 insufficient credit", func(t *testing.T) {
+		err := newTextError("insufficient credit", http.StatusPaymentRequired)
+		assert.True(t, IsUpstreamQuotaError(err))
+		assert.False(t, IsUpstreamRateLimitError(err))
+
+		// 混入明确限流信号时仍优先走 RateLimit（不按长期欠费熔断）
+		rateMixed := newTextError("Rate limit exceeded: rpm limit on insufficient credit", http.StatusTooManyRequests)
+		assert.False(t, IsUpstreamQuotaError(rateMixed))
+		assert.True(t, IsUpstreamRateLimitError(rateMixed))
+	})
+
+	t.Run("#154 upstream retry summary wrapper must not learn param", func(t *testing.T) {
+		for _, wrapped := range []*types.NewAPIError{
+			types.WithOpenAIError(types.OpenAIError{
+				Code:    "get_channel_failed",
+				Message: "重试渠道均失败（共 3 次尝试）: Unknown parameter: 'enable_thinking'. (request id: abc)",
+			}, http.StatusBadRequest),
+			newTextError("重试渠道均失败（共 3 次尝试）: Unknown parameter: 'enable_thinking'.", http.StatusServiceUnavailable),
+			newTextError("All retry channels failed (3 attempts): Unknown parameter: 'enable_thinking'.", http.StatusBadRequest),
+		} {
+			p, ok := IsParamNotSupportedError(wrapped)
+			assert.False(t, ok, "上游重试汇总包装不得误学为参数裁剪，got %q", p)
+			assert.True(t, IsRoutingExhaustedError(wrapped))
+			assert.True(t, IsUpstreamRelayError(wrapped))
+		}
+
+		// 反向守卫：直连上游报出的 Unknown parameter 仍正常学习裁剪
+		direct := newTextError("Unknown parameter: 'enable_thinking'.", http.StatusBadRequest)
+		p, ok := IsParamNotSupportedError(direct)
+		assert.True(t, ok)
+		assert.Equal(t, "enable_thinking", p)
+	})
+}

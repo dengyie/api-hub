@@ -802,3 +802,27 @@ func TestChannelScopedZCode429AndSSEBalanceDepletionSanitizedTo503(t *testing.T)
 		})
 	}
 }
+
+func TestChannelScoped402InsufficientCreditSanitizedTo503(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set("use_channel", []string{"525"})
+
+	err := types.NewErrorWithStatusCode(
+		errors.New("insufficient credit"),
+		types.ErrorCodeBadResponseBody,
+		http.StatusPaymentRequired,
+	)
+
+	sanitized := sanitizeChannelScopedTerminalError(c, err)
+	applyRelayTerminalStatusShield(c, sanitized)
+	writeRelayTerminalError(c, nil, types.RelayFormatOpenAI, sanitized)
+
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	body := w.Body.String()
+	assert.Contains(t, body, "上游渠道账号额度不足")
+	assert.NotContains(t, body, "insufficient credit")
+}

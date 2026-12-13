@@ -2082,3 +2082,76 @@ func TestStreamScannerHandler_MalformedFrameDuringClientCancelSkipsMalformedErro
 	assert.True(t, info.StreamStatus.IsClientAbort(), "客户端主动断开时应归因为 client_gone")
 	assert.False(t, info.StreamStatus.HasErrors(), "自主收尾导致的半截帧不得污染 soft_errors")
 }
+
+type burstOnCloseReader struct {
+	once   sync.Once
+	closed chan struct{}
+	burst  []byte
+	sent   bool
+}
+
+func (r *burstOnCloseReader) Read(p []byte) (int, error) {
+	<-r.closed
+	if r.sent {
+		return 0, io.ErrUnexpectedEOF
+	}
+	r.sent = true
+	n := copy(p, r.burst)
+	return n, io.ErrUnexpectedEOF
+}
+
+func (r *burstOnCloseReader) Close() error {
+	r.once.Do(func() { close(r.closed) })
+	return nil
+}
+
+// 生产实证（#339 mrouter.cn）：55s TTFT 超时触发关闭 resp.Body 的瞬间，
+// 缓冲流上游伴随返回已攒好的多帧数据与尾部截断 JSON。修复前 scanner 循环
+// 继续把这批帧放行到 dataHandler，导致 HTTP 200 已提交，外层被迫 response_committed
+// 无法换渠道。修复后 TTFT 超时立即 stop() 并在 markFirstByte/循环头部阻断交付。
+func TestStreamScannerHandler_TTFTTimeoutDoesNotLeakBufferedFrames(t *testing.T) {
+	prevPolicy := loadbalancer.GetPolicy()
+	t.Cleanup(func() {
+		loadbalancer.SetPolicy(prevPolicy)
+	})
+	loadbalancer.SetPolicy(&loadbalancer.Policy{
+		Enabled: true,
+		Default: loadbalancer.ChannelPolicy{TTFTTimeoutMs: 500},
+	})
+
+	burst := strings.Join([]string{
+		`data: {"id":"1","choices":[{"index":0,"delta":{"content":"first"}}]}`,
+		`data: {"id":"2","choices":[{"index":0,"delta":{"content":"second"}}]}`,
+		`data: {"id":"3","choices":[{"index":0,"delta":{"content":`,
+	}, "\n") + "\n"
+
+	reader := &burstOnCloseReader{
+		closed: make(chan struct{}),
+		burst:  []byte(burst),
+	}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	resp := &http.Response{Body: reader}
+	info := &relaycommon.RelayInfo{
+		IsStream:    true,
+		StartTime:   time.Now(),
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 339},
+	}
+
+	var handlerCalls atomic.Int64
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		handlerCalls.Add(1)
+		_, _ = c.Writer.WriteString("data: " + data + "\n\n")
+	})
+
+	require.True(t, loadbalancer.IsTTFTTimeout(err), "must return TTFTTimeoutError, got: %v", err)
+	assert.Zero(t, handlerCalls.Load(), "TTFT 超时后不得向 dataHandler 交付任何缓冲帧")
+	assert.False(t, c.Writer.Written(), "不得提前提交 HTTP 200，必须保留透明重试窗口")
+	assert.Zero(t, recorder.Body.Len())
+	assert.Zero(t, info.ReceivedResponseCount)
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+	require.NotNil(t, info.StreamStatus)
+	assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
+	assert.Zero(t, info.StreamStatus.TotalErrorCount(), "自主关停引发的截断不得记为额外流错误")
+}

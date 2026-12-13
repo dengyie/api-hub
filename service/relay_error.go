@@ -116,6 +116,9 @@ func ClassifyBreakerEffect(err *types.NewAPIError) (BreakerEffectType, time.Time
 	if types.IsUpstreamSentinelBlocked(err) {
 		return BreakerSentinel, time.Time{}
 	}
+	if loadbalancer.IsUpstreamOpaqueUnsupportedFieldError(err) {
+		return BreakerRelay, time.Time{}
+	}
 	if loadbalancer.IsUpstreamRelayError(err) {
 		return BreakerRelay, time.Time{}
 	}
@@ -164,6 +167,7 @@ func IsContextualReasoningHydration(c *gin.Context, err *types.NewAPIError) bool
 		loadbalancer.IsResponsesAPINotSupportedError(err) ||
 		loadbalancer.IsUpstreamSessionTurnLimitError(err) ||
 		loadbalancer.IsUpstreamContextWindowExceededError(err) ||
+		loadbalancer.IsUpstreamOpaqueUnsupportedFieldError(err) ||
 		loadbalancer.IsUpstreamRateLimitError(err) ||
 		strings.Contains(msg, "model is not supported") ||
 		strings.Contains(msg, "model not supported") ||
@@ -430,6 +434,9 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if loadbalancer.IsUpstreamDeserializationError(err) {
 		return PolicyDecision{Action: "retry", Reason: "upstream_deserialization_error", Source: "loadbalancer"}
 	}
+	if loadbalancer.IsUpstreamOpaqueUnsupportedFieldError(err) {
+		return PolicyDecision{Action: "retry", Reason: "upstream_unsupported_field_opaque", Source: "loadbalancer"}
+	}
 	if loadbalancer.IsResponsesAPINotSupportedError(err) {
 		return PolicyDecision{Action: "retry", Reason: "responses_api_not_supported", Source: "loadbalancer"}
 	}
@@ -508,6 +515,9 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	}
 	if loadbalancer.IsUpstreamModelUnavailableError(err) {
 		return PolicyDecision{Action: "retry", Reason: "model_unavailable_retry", Source: "loadbalancer"}
+	}
+	if loadbalancer.IsRoutingExhaustedError(err) {
+		return PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}
 	}
 	if operation_setting.IsAlwaysSkipRetryCode(err.GetErrorCode()) || operation_setting.IsAlwaysSkipRetryStatusCode(code) {
 		return PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}

@@ -266,6 +266,7 @@ func IsUpstreamQuotaError(err *types.NewAPIError) bool {
 		return false
 	}
 	if strings.Contains(msg, "credit insufficient balance") ||
+		strings.Contains(msg, "insufficient credit") ||
 		strings.Contains(msg, "insufficient_user_quota") ||
 		strings.Contains(msg, "insufficient_quota") ||
 		strings.Contains(msg, "insufficient balance") ||
@@ -432,6 +433,21 @@ func IsUpstreamDeserializationError(err *types.NewAPIError) bool {
 	return strings.Contains(msg, "untagged enum") ||
 		strings.Contains(msg, "failed to deserialize the json body") ||
 		strings.Contains(msg, "invalid json data: failed to deserialize")
+}
+
+// IsUpstreamOpaqueUnsupportedFieldError 识别「上游拒收某个字段但未点名字段名」的 400。
+// 生产实证（2026-12-09～13，#515 adaption / #516 adaption-muse）：稳定返回 HTTP 400 +
+// code=invalid_request + "The request contains an unsupported or invalid field"，
+// 无字段名可供 paramstrip 自动学习；此前落入 status_not_retryable 中途掐死整条重试链且永不熔断。
+func IsUpstreamOpaqueUnsupportedFieldError(err *types.NewAPIError) bool {
+	if err == nil || err.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	if _, ok := IsParamNotSupportedError(err); ok {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "the request contains an unsupported or invalid field")
 }
 
 // isHydrationMessage 是水合失败判据的唯一实现，三处调用点共用，避免口径漂移。
@@ -1234,6 +1250,8 @@ func IsUpstreamGatewayModelDisabled(err *types.NewAPIError) bool {
 		strings.Contains(msg, "model_is_disabled") ||
 		strings.Contains(msg, "model is not available") ||
 		strings.Contains(msg, "model not available") ||
+		strings.Contains(msg, "resourcepoolnomatchingbinding") ||
+		strings.Contains(msg, "resource pool no matching binding") ||
 		(strings.Contains(msg, "model") && (strings.Contains(msg, "is not available for this group") || strings.Contains(msg, "not available for this group"))) ||
 		(strings.Contains(msg, "model") && strings.Contains(msg, "is not supported when using")) ||
 		((strings.Contains(msg, "plan") || strings.Contains(msg, "account serves")) && strings.Contains(msg, "is not among them")) ||
@@ -1284,7 +1302,9 @@ func IsRoutingExhaustedError(err *types.NewAPIError) bool {
 		strings.Contains(msg, "無可用管道") ||
 		strings.Contains(msg, "可用渠道不存在") ||
 		strings.Contains(msg, "没有可用渠道") ||
-		strings.Contains(msg, "暂无可用渠道")
+		strings.Contains(msg, "暂无可用渠道") ||
+		strings.Contains(msg, "重试渠道均失败") ||
+		strings.Contains(msg, "all retry channels failed")
 }
 
 // BreakerScope 一次上游失效的熔断范围。
@@ -1399,11 +1419,36 @@ func ParseSelfHealingQuotaReset(err *types.NewAPIError, now time.Time) (time.Tim
 		return time.Time{}, false
 	}
 	msg := err.Error()
-	// 措辞 A："resets at HH:MM <City> time" —— 城市名映射到 IANA 时区。
+	// 措辞 A0："resets at YYYY-MM-DD HH:MM UTC"（如 #42 2026-12-13 实测）。
+	// 带具体日期时直接按对应日历解析，并校验合法性与 7 天合理窗口，不回落日循环分支。
+	if m := resetAtDatedRe.FindStringSubmatch(msg); m != nil {
+		loc, ok := resetCityTZ[strings.ToLower(m[3])]
+		if !ok {
+			return time.Time{}, false
+		}
+		var y, mo, d, hour, minute int
+		if n, serr := fmt.Sscanf(m[1]+" "+m[2], "%d-%d-%d %d:%d", &y, &mo, &d, &hour, &minute); serr != nil || n != 5 {
+			return time.Time{}, false
+		}
+		if mo < 1 || mo > 12 || d < 1 || d > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+			return time.Time{}, false
+		}
+		target := time.Date(y, time.Month(mo), d, hour, minute, 0, 0, loc)
+		if target.Year() != y || int(target.Month()) != mo || target.Day() != d {
+			return time.Time{}, false
+		}
+		if !target.After(now) || target.Sub(now) > 7*24*time.Hour {
+			return time.Time{}, false
+		}
+		return target, true
+	}
+	// 措辞 A："resets at HH:MM <City> time" / "reset at HH:MM UTC" —— 城市名映射到 IANA 时区。
 	if m := resetAtRe.FindStringSubmatch(msg); m != nil {
 		if loc, ok := resetCityTZ[strings.ToLower(m[2])]; ok {
 			var hour, minute int
-			fmt.Sscanf(m[1], "%d:%d", &hour, &minute)
+			if n, serr := fmt.Sscanf(m[1], "%d:%d", &hour, &minute); serr != nil || n != 2 || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+				return time.Time{}, false
+			}
 			return nextDailyTime(now, loc, hour, minute), true
 		}
 		return time.Time{}, false
@@ -1420,8 +1465,10 @@ func ParseSelfHealingQuotaReset(err *types.NewAPIError, now time.Time) (time.Tim
 }
 
 var (
+	// "resets at 2026-12-13 16:00 UTC" / "resets at 2026-12-13 00:00 Shanghai time"
+	resetAtDatedRe = regexp.MustCompile(`(?i)resets?\s+at\s+(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})(?::\d{2})?\s+([A-Za-z]+)(?:\s+time)?\b`)
 	// "resets at 00:00 Moscow time" / "reset at 05:00 UTC" 等。
-	resetAtRe = regexp.MustCompile(`(?i)resets? at (\d{1,2}:\d{2})\s+([A-Za-z]+)\s+time`)
+	resetAtRe = regexp.MustCompile(`(?i)resets?\s+at\s+(\d{1,2}:\d{2})(?::\d{2})?\s+([A-Za-z]+)(?:\s+time)?\b`)
 	// "明天凌晨0点自动重置" / "明天0点重置" / "凌晨3点自动重置"。
 	resetCNRe = regexp.MustCompile(`(明天|明日)?凌晨?(\d{1,2})?点[^。]{0,20}重置`)
 )
@@ -1430,7 +1477,9 @@ var (
 var resetCityTZ = map[string]*time.Location{
 	"moscow":   mustLoc("Europe/Moscow"),
 	"utc":      time.UTC,
+	"gmt":      time.UTC,
 	"shanghai": shanghaiLoc(),
+	"beijing":  shanghaiLoc(),
 }
 
 func shanghaiLoc() *time.Location {

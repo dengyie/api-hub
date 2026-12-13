@@ -909,4 +909,65 @@ func TestContextualReasoningHydrationOpaque400(t *testing.T) {
 		assert.False(t, decision.IsPreStreamNonTTFT)
 		assert.False(t, decision.StripResponsesReasoning)
 	})
+
+	t.Run("#65/#125 ResourcePoolNoMatchingBinding routes to model_unavailable_retry + BreakerModelUnavailable", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		for _, err := range []*types.NewAPIError{
+			types.WithOpenAIError(types.OpenAIError{Code: "9", Message: "ResourcePoolNoMatchingBinding"}, http.StatusBadRequest),
+			types.NewErrorWithStatusCode(errors.New("ResourcePoolNoMatchingBinding"), types.ErrorCodeBadResponseBody, http.StatusBadRequest),
+		} {
+			decision := EvaluateRelayFailure(c, err, 2)
+			assert.Equal(t, PolicyDecision{Action: "retry", Reason: "model_unavailable_retry", Source: "loadbalancer"}, decision.PolicyDecision)
+			assert.Equal(t, BreakerModelUnavailable, decision.BreakerEffect)
+		}
+	})
+
+	t.Run("#515/#516 opaque unsupported field retries with BreakerRelay and is not hijacked by hydration", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		common.SetContextKey(c, constant.ContextKeyResponsesHadReasoning, true)
+		err := types.NewErrorWithStatusCode(
+			errors.New("The request contains an unsupported or invalid field"),
+			types.ErrorCodeBadResponseBody,
+			http.StatusBadRequest,
+		)
+		assert.False(t, IsContextualReasoningHydration(c, err))
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_unsupported_field_opaque", Source: "loadbalancer"}, decision.PolicyDecision)
+		assert.Equal(t, BreakerRelay, decision.BreakerEffect)
+		assert.False(t, decision.StripResponsesReasoning)
+		assert.Empty(t, decision.LearnedParam)
+	})
+
+	t.Run("#525 402 insufficient credit retries via upstream_quota_exhausted + BreakerQuota", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		err := types.NewErrorWithStatusCode(errors.New("insufficient credit"), types.ErrorCodeBadResponseBody, http.StatusPaymentRequired)
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_quota_exhausted", Source: "loadbalancer"}, decision.PolicyDecision)
+		assert.Equal(t, BreakerQuota, decision.BreakerEffect)
+	})
+
+	t.Run("#154 upstream retry summary wrapper routes to upstream_relay_error without learning param", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		for _, err := range []*types.NewAPIError{
+			types.WithOpenAIError(types.OpenAIError{
+				Code:    "get_channel_failed",
+				Message: "重试渠道均失败（共 3 次尝试）: Unknown parameter: 'enable_thinking'.",
+			}, http.StatusBadRequest),
+			types.NewErrorWithStatusCode(
+				errors.New("重试渠道均失败（共 3 次尝试）: Unknown parameter: 'enable_thinking'."),
+				types.ErrorCodeBadResponseBody,
+				http.StatusBadRequest,
+			),
+			types.NewErrorWithStatusCode(
+				errors.New("重试渠道均失败（共 3 次尝试）: Unknown parameter: 'enable_thinking'."),
+				types.ErrorCodeBadResponseBody,
+				http.StatusServiceUnavailable,
+			),
+		} {
+			decision := EvaluateRelayFailure(c, err, 2)
+			assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}, decision.PolicyDecision)
+			assert.Equal(t, BreakerRelay, decision.BreakerEffect)
+			assert.Empty(t, decision.LearnedParam)
+		}
+	})
 }

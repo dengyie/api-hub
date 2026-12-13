@@ -512,6 +512,14 @@ func isReasoningEffortNotSupportedMessage(msgLower, msg string) bool {
 	return false
 }
 
+// isUpstreamRetrySummaryWrapper 识别上游聚合中继站自己的「多跳重试均失败」汇总包装文案
+// （如 #154 返回 `重试渠道均失败（共 3 次尝试）: Unknown parameter: 'enable_thinking'.`）。
+// 该错误属于上游自身池耗尽/中继异常，不得拿内层原因在本网关学习参数裁剪或跳过渠道熔断。
+func isUpstreamRetrySummaryWrapper(msgLower string) bool {
+	return strings.Contains(msgLower, "重试渠道均失败") ||
+		strings.Contains(msgLower, "all retry channels failed")
+}
+
 // IsParamNotSupportedError 判断是否为「参数不支持」错误，是则返回参数名。
 // 支持 thinking/reasoning_effort/enable_thinking/stream_options 等。
 //
@@ -536,6 +544,9 @@ func IsParamNotSupportedError(err *types.NewAPIError) (string, bool) {
 	}
 	msg := err.Error()
 	msgLower := strings.ToLower(msg)
+	if isUpstreamRetrySummaryWrapper(msgLower) {
+		return "", false
+	}
 
 	// 400 走完整判据（含散文式措辞与 reasoning_effort 等级启发式），
 	// 行为与既往逐位一致 —— 那 71 条生产 400 正是靠它自愈的，不能动。

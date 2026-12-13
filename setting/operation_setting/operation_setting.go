@@ -17,6 +17,7 @@ var defaultAutomaticDisableKeywords = []string{
 	"Operation not allowed",
 	"Your account is not authorized",
 	"credit insufficient balance",
+	"insufficient credit",
 	"insufficient_user_quota",
 	"insufficient_quota",
 	"insufficient balance",

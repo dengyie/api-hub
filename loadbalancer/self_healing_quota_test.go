@@ -60,5 +60,46 @@ func TestParseSelfHealingQuotaReset(t *testing.T) {
 			t.Fatal("unknown city must return false so caller uses fixed fallback")
 		}
 	})
+
+	t.Run("ch42 dated UTC format", func(t *testing.T) {
+		nowD := time.Date(2026, 12, 13, 8, 30, 0, 0, time.UTC)
+		err := types.NewErrorWithStatusCode(errors.New("Daily usage limit exceeded: at most 1 pt per day (Beijing time) for this key. It resets at 2026-12-13 16:00 UTC (2026-12-14 00:00 UTC+8)."), types.ErrorCodeBadResponseBody, http.StatusTooManyRequests)
+		got, ok := ParseSelfHealingQuotaReset(err, nowD)
+		if !ok {
+			t.Fatal("expected parse ok for #42 dated UTC format")
+		}
+		want := time.Date(2026, 12, 13, 16, 0, 0, 0, time.UTC)
+		if !got.Equal(want) {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	})
+
+	t.Run("bare HH:MM UTC without time suffix", func(t *testing.T) {
+		nowD := time.Date(2026, 12, 13, 8, 30, 0, 0, time.UTC)
+		err := types.NewErrorWithStatusCode(errors.New("Daily limit exhausted. It will reset at 05:00 UTC."), types.ErrorCodeBadResponseBody, http.StatusTooManyRequests)
+		got, ok := ParseSelfHealingQuotaReset(err, nowD)
+		if !ok {
+			t.Fatal("expected parse ok for bare HH:MM UTC")
+		}
+		want := time.Date(2026, 12, 14, 5, 0, 0, 0, time.UTC)
+		if !got.Equal(want) {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	})
+
+	t.Run("dated reset boundaries return false", func(t *testing.T) {
+		nowD := time.Date(2026, 12, 13, 17, 0, 0, 0, time.UTC)
+		cases := []string{
+			"It resets at 2026-12-13 16:00 UTC", // past
+			"It resets at 2026-02-31 16:00 UTC", // invalid calendar date
+			"It resets at 2099-12-13 16:00 UTC", // far future (>7d)
+		}
+		for _, msg := range cases {
+			err := types.NewErrorWithStatusCode(errors.New(msg), types.ErrorCodeBadResponseBody, http.StatusTooManyRequests)
+			if got, ok := ParseSelfHealingQuotaReset(err, nowD); ok {
+				t.Fatalf("expected false for %q, got %v", msg, got)
+			}
+		}
+	})
 }
 
