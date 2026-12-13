@@ -388,6 +388,7 @@ func SanitizeEmptyToolParameters(request *dto.GeneralOpenAIRequest, info *relayc
 		return
 	}
 	const placeholderProperty = "_schema_padding"
+	var toolsCopy []dto.ToolCallRequest
 	for i, tool := range request.Tools {
 		if !strings.EqualFold(tool.Type, "function") {
 			continue
@@ -404,17 +405,23 @@ func SanitizeEmptyToolParameters(request *dto.GeneralOpenAIRequest, info *relayc
 		if propOk && len(props) > 0 {
 			continue
 		}
-		if params == nil {
-			params = map[string]any{}
+		if toolsCopy == nil {
+			toolsCopy = make([]dto.ToolCallRequest, len(request.Tools))
+			copy(toolsCopy, request.Tools)
+			request.Tools = toolsCopy
 		}
-		params["properties"] = map[string]any{
+		paramsCopy := make(map[string]any, len(params)+1)
+		for k, v := range params {
+			paramsCopy[k] = v
+		}
+		paramsCopy["properties"] = map[string]any{
 			placeholderProperty: map[string]any{
 				"type":        "string",
 				"description": "Reserved placeholder; this tool takes no parameters.",
 			},
 		}
-		tool.Function.Parameters = params
-		request.Tools[i] = tool
+		tool.Function.Parameters = paramsCopy
+		toolsCopy[i] = tool
 	}
 }
 

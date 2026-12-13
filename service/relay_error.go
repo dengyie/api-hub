@@ -116,6 +116,9 @@ func ClassifyBreakerEffect(err *types.NewAPIError) (BreakerEffectType, time.Time
 	if types.IsUpstreamSentinelBlocked(err) {
 		return BreakerSentinel, time.Time{}
 	}
+	if loadbalancer.IsUpstreamDeserializationError(err) {
+		return BreakerRelay, time.Time{}
+	}
 	if loadbalancer.IsUpstreamOpaqueUnsupportedFieldError(err) {
 		return BreakerRelay, time.Time{}
 	}
@@ -167,6 +170,7 @@ func IsContextualReasoningHydration(c *gin.Context, err *types.NewAPIError) bool
 		loadbalancer.IsResponsesAPINotSupportedError(err) ||
 		loadbalancer.IsUpstreamSessionTurnLimitError(err) ||
 		loadbalancer.IsUpstreamContextWindowExceededError(err) ||
+		loadbalancer.IsUpstreamDeserializationError(err) ||
 		loadbalancer.IsUpstreamOpaqueUnsupportedFieldError(err) ||
 		loadbalancer.IsUpstreamRateLimitError(err) ||
 		strings.Contains(msg, "model is not supported") ||
@@ -395,7 +399,13 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if _, ok := loadbalancer.ParseMaxCompletionTokensLimit(err); ok {
 		return PolicyDecision{Action: "retry", Reason: "max_completion_tokens_clamped", Source: "loadbalancer"}
 	}
-	// 同上，但报文不带上限数值、无从钳制：上限属于该渠道，换渠道重试。
+	// 输入超出单渠道上下文窗口上限（#90：HTTP 400 code=context_window_exceeded）：
+	// 须先于 IsUpstreamMaxTokensTooLarge 判定，避免报文尾部附带的 "(requested max_tokens ...)"
+	// 劫持成 max_tokens_too_large。
+	if loadbalancer.IsUpstreamContextWindowExceededError(err) {
+		return PolicyDecision{Action: "retry", Reason: "context_window_exceeded", Source: "loadbalancer"}
+	}
+	// 上限属于该渠道、且报文不带可钳制上限数值：换渠道重试。
 	if loadbalancer.IsUpstreamMaxTokensTooLarge(err) {
 		return PolicyDecision{Action: "retry", Reason: "max_tokens_too_large", Source: "loadbalancer"}
 	}
@@ -403,9 +413,6 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	// 解除会话亲和后换其他渠道重试即可续接。
 	if loadbalancer.IsUpstreamSessionTurnLimitError(err) {
 		return PolicyDecision{Action: "retry", Reason: "session_turn_limit_exceeded", Source: "loadbalancer"}
-	}
-	if loadbalancer.IsUpstreamContextWindowExceededError(err) {
-		return PolicyDecision{Action: "retry", Reason: "context_window_exceeded", Source: "loadbalancer"}
 	}
 	// 以下三类必须**先于** alwaysSkipCodes / 状态码区间闸门判定（即位于
 	// 下方 IsAlwaysSkipRetryCode 那两道闸门之前）。

@@ -113,4 +113,33 @@ func TestSanitizeEmptyToolParameters(t *testing.T) {
 		assert.False(t, IsKunyouStyleResponsesRelay(normalInfo))
 		assert.False(t, IsKunyouStyleResponsesRelay(nil))
 	})
+
+	t.Run("does not mutate caller shared Tools slice or Parameters map on retry", func(t *testing.T) {
+		origEmptyProps := map[string]any{}
+		origParams := map[string]any{"type": "object", "properties": origEmptyProps}
+		sharedTools := []dto.ToolCallRequest{
+			{Type: "function", Function: dto.FunctionRequest{
+				Name:       "get_time",
+				Parameters: origParams,
+			}},
+		}
+		req := &dto.GeneralOpenAIRequest{Tools: sharedTools}
+		SanitizeEmptyToolParameters(req, kunyouInfo)
+
+		// 新切片必须带 _schema_padding
+		sanitizedParams, ok := req.Tools[0].Function.Parameters.(map[string]any)
+		require.True(t, ok)
+		sanitizedProps, ok := sanitizedParams["properties"].(map[string]any)
+		require.True(t, ok)
+		assert.Contains(t, sanitizedProps, "_schema_padding")
+
+		// 原始切片与原始 map 绝不可被就地污染（换渠道重试仍干净）
+		rawOrigParams, ok := sharedTools[0].Function.Parameters.(map[string]any)
+		require.True(t, ok)
+		rawOrigProps, ok := rawOrigParams["properties"].(map[string]any)
+		require.True(t, ok)
+		assert.Empty(t, rawOrigProps)
+		assert.Empty(t, origEmptyProps)
+		assert.Equal(t, map[string]any{"type": "object", "properties": origEmptyProps}, origParams)
+	})
 }

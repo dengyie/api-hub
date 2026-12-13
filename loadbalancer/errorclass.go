@@ -265,8 +265,15 @@ func IsUpstreamQuotaError(err *types.NewAPIError) bool {
 	if hasExplicitRateLimitSignal(err) {
 		return false
 	}
+	if err.StatusCode == http.StatusPaymentRequired && !IsUpstreamSubscriptionInvalidError(err) {
+		return true
+	}
 	if strings.Contains(msg, "credit insufficient balance") ||
 		strings.Contains(msg, "insufficient credit") ||
+		strings.Contains(msg, "don't have any credits") ||
+		strings.Contains(msg, "do not have any credits") ||
+		strings.Contains(msg, "out of credits") ||
+		strings.Contains(msg, "no credits remaining") ||
 		strings.Contains(msg, "insufficient_user_quota") ||
 		strings.Contains(msg, "insufficient_quota") ||
 		strings.Contains(msg, "insufficient balance") ||
@@ -916,6 +923,9 @@ func IsUpstreamMaxTokensTooLarge(err *types.NewAPIError) bool {
 	if err == nil || err.StatusCode != http.StatusBadRequest {
 		return false
 	}
+	if IsUpstreamContextWindowExceededError(err) {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
 	if !strings.Contains(msg, "max_tokens") && !strings.Contains(msg, "max_completion_tokens") && !strings.Contains(msg, "max_output_tokens") {
 		return false
@@ -1278,15 +1288,23 @@ func IsUpstreamGatewayModelDisabled(err *types.NewAPIError) bool {
 // 该措辞来自 new-api 家族自己的 distributor 模板（i18n/locales/en.yaml 的
 // distributor.no_available_channel），本网关与上游 CPA 用的是同一句，
 // 所以文本匹配对两者都成立。
+func isRoutingExhaustedCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "get_channel_failed", "no_healthy_account", "all_channels_disabled":
+		return true
+	}
+	return false
+}
+
 func IsRoutingExhaustedError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
 	// 机器可读码优先：本网关自己产出的这一类现在带 no_available_channel；
-	// 部分上游中转站路由耗尽时则直接返回 get_channel_failed（如 #248）。
+	// 部分上游中转站路由耗尽/无健康账号/全渠道暂时禁用时返回 get_channel_failed / no_healthy_account / all_channels_disabled。
 	if err.GetErrorCode() == types.ErrorCodeNoAvailableChannel ||
-		strings.EqualFold(string(err.GetErrorCode()), "get_channel_failed") ||
-		strings.EqualFold(relayErrorCodeString(err.RelayError), "get_channel_failed") {
+		isRoutingExhaustedCode(string(err.GetErrorCode())) ||
+		isRoutingExhaustedCode(relayErrorCodeString(err.RelayError)) {
 		return true
 	}
 	// 上游透传的同款措辞（上游也是 new-api/One-API 家族），此时 error_code 由上游决定、
@@ -1303,6 +1321,10 @@ func IsRoutingExhaustedError(err *types.NewAPIError) bool {
 		strings.Contains(msg, "可用渠道不存在") ||
 		strings.Contains(msg, "没有可用渠道") ||
 		strings.Contains(msg, "暂无可用渠道") ||
+		strings.Contains(msg, "no_healthy_account") ||
+		strings.Contains(msg, "all_channels_disabled") ||
+		strings.Contains(msg, "all accounts are temporarily unavailable") ||
+		strings.Contains(msg, "temporarily unroutable") ||
 		strings.Contains(msg, "重试渠道均失败") ||
 		strings.Contains(msg, "all retry channels failed")
 }

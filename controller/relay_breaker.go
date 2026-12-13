@@ -208,6 +208,19 @@ func applyUpstreamFailureEffectsWithRetry(c *gin.Context, channel *model.Channel
 			basis+"，已定时熔断到 "+until.Format("01-02 15:04 MST")+"，到点自动回池")
 		tripSiblingsForSelfHealing(channel, modelName, effective, until)
 		return
+	} else if !loadbalancer.IsBreakerExempt(channel.Id) &&
+		loadbalancer.IsSelfHealingQuotaError(newAPIError) &&
+		loadbalancer.IsUpstreamQuotaError(newAPIError) {
+		now := time.Now()
+		if resetAt, ok := loadbalancer.ParseSelfHealingQuotaReset(newAPIError, now); ok && resetAt.After(now) {
+			effective := scopeOf(newAPIError)
+			loadbalancer.GlobalTracker().TripBreakerUntil(channel.Id, effective, resetAt)
+			logBreakerAlert(c, channel.Id,
+				fmt.Sprintf("渠道 #%d [%s] 上游周期额度耗尽（自愈型，解析到明确重置时刻）", channel.Id, scopeLabel(effective)),
+				"解析到额度重置时间点 "+resetAt.Format("2006-01-02 15:04 MST")+"，已定时熔断到 "+resetAt.Format("01-02 15:04 MST")+"，到点自动回池")
+			tripSiblingsForSelfHealing(channel, modelName, effective, resetAt)
+			return
+		}
 	}
 
 	// 智能负载：基于收敛的错误分类执行严格单次熔断

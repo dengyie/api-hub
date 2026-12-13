@@ -3,9 +3,12 @@ package controller
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dengyie/apihub/common"
 	"github.com/dengyie/apihub/loadbalancer"
@@ -402,5 +405,75 @@ func TestBreakerStreamBrokenLogReflectsWillRetry(t *testing.T) {
 
 		assert.Contains(t, f.logs.String(), "已立即熔断（不触发重试）")
 		assert.NotContains(t, f.logs.String(), "已立即熔断并触发重试")
+	})
+}
+
+func TestSelfHealingQuotaAutoTimedByExplicitResetTimestamp(t *testing.T) {
+	futureReset := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Minute)
+	explicitMsg := fmt.Sprintf(
+		"Daily usage limit exceeded: at most 1 pt per day (Beijing time) for this key. It resets at %s UTC.",
+		futureReset.Format("2006-01-02 15:04"),
+	)
+
+	t.Run("unconfigured channel with explicit reset timestamp enters timed breaker until resetAt", func(t *testing.T) {
+		const chID = 7811
+		f := newBreakerTripFixture(t, chID)
+		f.captureLogs(t)
+		err := types.NewErrorWithStatusCode(errors.New(explicitMsg), types.ErrorCodeBadResponseBody, http.StatusTooManyRequests)
+
+		applyUpstreamFailureEffects(f.c, f.channel, f.info, f.attempt, err)
+
+		ok, reason := loadbalancer.GlobalTracker().IsAvailable(chID, f.info.OriginModelName)
+		assert.False(t, ok, "应按明确重置时间点进入定时熔断")
+		assert.Equal(t, loadbalancer.ReasonCircuitBlockedUntil, reason)
+		assert.Contains(t, f.logs.String(), "解析到明确重置时刻")
+	})
+
+	t.Run("unconfigured channel without parseable reset timestamp falls back to normal BreakerQuota", func(t *testing.T) {
+		const chID = 7812
+		f := newBreakerTripFixture(t, chID)
+		f.captureLogs(t)
+		err := types.NewErrorWithStatusCode(errors.New("Free usage limit reached. Please upgrade."), types.ErrorCodeBadResponseBody, http.StatusTooManyRequests)
+
+		applyUpstreamFailureEffects(f.c, f.channel, f.info, f.attempt, err)
+
+		ok, _ := loadbalancer.GlobalTracker().IsAvailable(chID, f.info.OriginModelName)
+		assert.False(t, ok)
+		assert.Contains(t, f.logs.String(), "上游额度已耗尽")
+		assert.NotContains(t, f.logs.String(), "解析到明确重置时刻")
+	})
+
+	t.Run("unconfigured channel with explicit rpm signal and resets at falls through to BreakerRateLimit", func(t *testing.T) {
+		const chID = 7813
+		f := newBreakerTripFixture(t, chID)
+		f.captureLogs(t)
+		rpmMsg := fmt.Sprintf("Rate limit exceeded: max 10 rpm; resets at %s UTC.", futureReset.Format("2006-01-02 15:04"))
+		err := types.NewErrorWithStatusCode(errors.New(rpmMsg), types.ErrorCodeBadResponseBody, http.StatusTooManyRequests)
+
+		applyUpstreamFailureEffects(f.c, f.channel, f.info, f.attempt, err)
+
+		assert.Contains(t, f.logs.String(), "上游限流/并发超限")
+		assert.NotContains(t, f.logs.String(), "解析到明确重置时刻")
+	})
+
+	t.Run("breaker_exempt channel with explicit reset timestamp still soft-degrades", func(t *testing.T) {
+		const chID = 7814
+		f := newBreakerTripFixture(t, chID)
+		p := breakerTripTestPolicy()
+		p.Channels = map[int]loadbalancer.ChannelPolicy{
+			chID: {BreakerExempt: true},
+		}
+		loadbalancer.SetPolicy(p)
+		f.captureLogs(t)
+		err := types.NewErrorWithStatusCode(errors.New(explicitMsg), types.ErrorCodeBadResponseBody, http.StatusTooManyRequests)
+
+		applyUpstreamFailureEffects(f.c, f.channel, f.info, f.attempt, err)
+
+		tracker := loadbalancer.GlobalTracker()
+		assert.True(t, tracker.IsDegraded(chID, f.info.OriginModelName))
+		ok, _ := tracker.IsAvailable(chID, f.info.OriginModelName)
+		assert.True(t, ok)
+		assert.Contains(t, f.logs.String(), "改为软降级")
+		assert.NotContains(t, f.logs.String(), "解析到明确重置时刻")
 	})
 }

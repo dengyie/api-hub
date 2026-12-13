@@ -970,4 +970,69 @@ func TestContextualReasoningHydrationOpaque400(t *testing.T) {
 			assert.Empty(t, decision.LearnedParam)
 		}
 	})
+
+	t.Run("#78 deserialization 400 with reasoning flag uses BreakerRelay and never hijacked as hydration", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		common.SetContextKey(c, constant.ContextKeyResponsesHadReasoning, true)
+		err := types.NewErrorWithStatusCode(
+			errors.New("Invalid JSON data: Failed to deserialize the JSON body into the target type: input: data did not match any variant of untagged enum ResponseInput"),
+			types.ErrorCodeBadResponseBody,
+			http.StatusBadRequest,
+		)
+		assert.False(t, IsContextualReasoningHydration(c, err))
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_deserialization_error", Source: "loadbalancer"}, decision.PolicyDecision)
+		assert.Equal(t, BreakerRelay, decision.BreakerEffect)
+		assert.False(t, decision.StripResponsesReasoning)
+	})
+
+	t.Run("#36 402 no credits vs #440 subscription 402", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		err36 := types.NewErrorWithStatusCode(
+			errors.New("Hi! You don't have any credits yet. Buy credits or choose a plan to get started at https://example.com"),
+			types.ErrorCodeBadResponseBody,
+			http.StatusPaymentRequired,
+		)
+		d36 := EvaluateRelayFailure(c, err36, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_quota_exhausted", Source: "loadbalancer"}, d36.PolicyDecision)
+		assert.Equal(t, BreakerQuota, d36.BreakerEffect)
+
+		err440 := types.NewErrorWithStatusCode(
+			errors.New("Your organization has no active subscription. Choose a plan to send requests, or contact support."),
+			types.ErrorCodeBadResponseBody,
+			http.StatusPaymentRequired,
+		)
+		d440 := EvaluateRelayFailure(c, err440, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_permission_denied", Source: "loadbalancer"}, d440.PolicyDecision)
+		assert.Equal(t, BreakerPermission, d440.BreakerEffect)
+	})
+
+	t.Run("#318 and #11 routing exhausted route to upstream_relay_error + BreakerRelay", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		for _, err := range []*types.NewAPIError{
+			types.WithOpenAIError(types.OpenAIError{
+				Code:    "no_healthy_account",
+				Message: "all accounts are temporarily unavailable, please retry later",
+			}, http.StatusServiceUnavailable),
+			types.WithOpenAIError(types.OpenAIError{
+				Code:    "all_channels_disabled",
+				Message: `Model "evomap-deepseek-v4-flash" is temporarily unroutable (all_channels_disabled); please retry shortly.`,
+			}, http.StatusConflict),
+		} {
+			decision := EvaluateRelayFailure(c, err, 2)
+			assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}, decision.PolicyDecision)
+			assert.Equal(t, BreakerRelay, decision.BreakerEffect)
+		}
+	})
+
+	t.Run("#90 full message with requested max_tokens keeps context_window_exceeded", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		err := types.WithOpenAIError(types.OpenAIError{
+			Code:    "context_window_exceeded",
+			Message: "The input exceeds the model's context window: DeepSeek-V4.1-Flash: 135202 > 128000 (includes upstream context baseline) (requested max_tokens 20000, not counted)",
+		}, http.StatusBadRequest)
+		decision := EvaluateRelayFailure(c, err, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "context_window_exceeded", Source: "loadbalancer"}, decision.PolicyDecision)
+		assert.Equal(t, BreakerNone, decision.BreakerEffect)
+	})
 }

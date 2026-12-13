@@ -362,6 +362,22 @@ func TestProductionFixes_20261213_AutoDisableGuards(t *testing.T) {
 			name: "#154 wrapped retry summary",
 			err:  types.WithOpenAIError(types.OpenAIError{Code: "get_channel_failed", Message: "重试渠道均失败（共 3 次尝试）: Unknown parameter: 'enable_thinking'."}, http.StatusBadRequest),
 		},
+		{
+			name: "#78 upstream deserialization 400",
+			err:  types.NewErrorWithStatusCode(errString("Invalid JSON data: Failed to deserialize the JSON body into the target type: input: data did not match any variant of untagged enum ResponseInput"), types.ErrorCodeBadResponseBody, http.StatusBadRequest),
+		},
+		{
+			name: "#318 no_healthy_account",
+			err:  types.WithOpenAIError(types.OpenAIError{Code: "no_healthy_account", Message: "all accounts are temporarily unavailable, please retry later"}, http.StatusServiceUnavailable),
+		},
+		{
+			name: "#11 all_channels_disabled",
+			err:  types.WithOpenAIError(types.OpenAIError{Code: "all_channels_disabled", Message: `Model "evomap-deepseek-v4-flash" is temporarily unroutable (all_channels_disabled); please retry shortly.`}, http.StatusConflict),
+		},
+		{
+			name: "self-healing periodic reset quota never triggers auto-disable even on 402",
+			err:  types.NewErrorWithStatusCode(errString("Daily usage limit exceeded. It resets at 2026-12-13 16:00 UTC"), types.ErrorCodeBadResponseBody, http.StatusPaymentRequired),
+		},
 	}
 	for _, tc := range neverDisableCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -374,6 +390,13 @@ func TestProductionFixes_20261213_AutoDisableGuards(t *testing.T) {
 
 	t.Run("#525 402 insufficient credit triggers keyword auto-disable", func(t *testing.T) {
 		err := types.NewErrorWithStatusCode(errString("insufficient credit"), types.ErrorCodeBadResponseBody, http.StatusPaymentRequired)
+		verdict := classifyAutoDisable(channelID, err)
+		assert.True(t, verdict.Disable)
+		assert.Equal(t, loadbalancer.CorroborationClassKeyword, verdict.Class)
+	})
+
+	t.Run("#36 402 don't have any credits triggers keyword auto-disable", func(t *testing.T) {
+		err := types.NewErrorWithStatusCode(errString("Hi! You don't have any credits yet. Buy credits or choose a plan."), types.ErrorCodeBadResponseBody, http.StatusPaymentRequired)
 		verdict := classifyAutoDisable(channelID, err)
 		assert.True(t, verdict.Disable)
 		assert.Equal(t, loadbalancer.CorroborationClassKeyword, verdict.Class)

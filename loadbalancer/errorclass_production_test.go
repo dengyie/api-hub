@@ -697,3 +697,53 @@ func TestProductionFixes_20261213(t *testing.T) {
 		assert.Equal(t, "enable_thinking", p)
 	})
 }
+
+func TestProductionFixes_20261213_Round2(t *testing.T) {
+	t.Run("#36 402 no credits and generic 402 quota vs #440 subscription/429 rate-limit guards", func(t *testing.T) {
+		noCredits := newTextError("Hi! You don't have any credits yet. Buy credits or choose a plan to get started at https://example.com", http.StatusPaymentRequired)
+		assert.True(t, IsUpstreamQuotaError(noCredits))
+		assert.False(t, IsUpstreamRateLimitError(noCredits))
+
+		generic402 := newTextError("Payment required to access this endpoint.", http.StatusPaymentRequired)
+		assert.True(t, IsUpstreamQuotaError(generic402))
+		assert.False(t, IsUpstreamRateLimitError(generic402))
+
+		// #440 订阅失效型 402 仍归属 IsUpstreamSubscriptionInvalidError，不得被 402 额度兜底吞掉
+		noSub402 := newTextError("Your organization has no active subscription. Choose a plan to send requests, or contact support.", http.StatusPaymentRequired)
+		assert.True(t, IsUpstreamSubscriptionInvalidError(noSub402))
+		assert.False(t, IsUpstreamQuotaError(noSub402))
+
+		// 含 rpm 瞬时限流信号的 402 仍优先走限流
+		rate402 := newTextError("Rate limit exceeded: 10 rpm allowed", http.StatusPaymentRequired)
+		assert.False(t, IsUpstreamQuotaError(rate402))
+		assert.True(t, IsUpstreamRateLimitError(rate402))
+	})
+
+	t.Run("#318 no_healthy_account and #11 all_channels_disabled route as RoutingExhausted", func(t *testing.T) {
+		cases := []*types.NewAPIError{
+			types.WithOpenAIError(types.OpenAIError{
+				Code:    "no_healthy_account",
+				Message: "all accounts are temporarily unavailable, please retry later",
+			}, http.StatusServiceUnavailable),
+			types.WithOpenAIError(types.OpenAIError{
+				Code:    "all_channels_disabled",
+				Message: `Model "evomap-deepseek-v4-flash" is temporarily unroutable (all_channels_disabled); please retry shortly.`,
+			}, http.StatusConflict),
+		}
+		for _, err := range cases {
+			assert.True(t, IsRoutingExhaustedError(err))
+			assert.True(t, IsUpstreamRelayError(err))
+			assert.False(t, IsUpstreamQuotaError(err))
+			assert.False(t, IsUpstreamPermissionError(err))
+		}
+	})
+
+	t.Run("#90 context_window_exceeded with requested max_tokens footer is not hijacked by MaxTokensTooLarge", func(t *testing.T) {
+		ch90Full := types.WithOpenAIError(types.OpenAIError{
+			Code:    "context_window_exceeded",
+			Message: "The input exceeds the model's context window: DeepSeek-V4.1-Flash: 135202 > 128000 (includes upstream context baseline) (requested max_tokens 20000, not counted)",
+		}, http.StatusBadRequest)
+		assert.True(t, IsUpstreamContextWindowExceededError(ch90Full))
+		assert.False(t, IsUpstreamMaxTokensTooLarge(ch90Full))
+	})
+}
