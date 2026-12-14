@@ -2155,3 +2155,247 @@ func TestStreamScannerHandler_TTFTTimeoutDoesNotLeakBufferedFrames(t *testing.T)
 	assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
 	assert.Zero(t, info.StreamStatus.TotalErrorCount(), "自主关停引发的截断不得记为额外流错误")
 }
+
+// ---------- 伪 200 空流拦截：RequireTerminal 协议缺失终止事件不得因 [DONE] 放行 ----------
+
+// 生产实证（2026-12-14 #537 glm-5.3-flash）：上游失败后返回 200 SSE，仅发一帧
+// choices=[] + usage(completion_tokens=0) + data:[DONE]。此前 shouldFlushHeldPrefix
+// 对 StreamEndReasonDone 无条件返回 true，将该空 usage 帧放行下发，导致
+// deliveredFrames=1 绕过 EmptyStreamError 判定，网关误记为 2s 快速成功并全额扣费。
+func TestStreamScannerHandler_RequireTerminal_UsageOnlyDoneIsEmptyStream(t *testing.T) {
+	t.Parallel()
+
+	usageFrame := `{"id":"","object":"chat.completion.chunk","created":0,"model":"glm-5.3-flash","system_fingerprint":"","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":0,"total_tokens":50,"prompt_tokens_details":{"cached_tokens":0,"text_tokens":0,"audio_tokens":0,"image_tokens":0},"completion_tokens_details":{"text_tokens":0,"audio_tokens":0,"image_tokens":0,"reasoning_tokens":0},"input_tokens":0,"output_tokens":0,"input_tokens_details":null,"claude_cache_creation_5_m_tokens":0,"claude_cache_creation_1_h_tokens":0}}`
+	body := "data: " + usageFrame + "\n\ndata: [DONE]\n\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	var emptyErr *loadbalancer.EmptyStreamError
+	require.ErrorAs(t, err, &emptyErr)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, got, "无终止事件的纯 usage + [DONE] 空流不得放行")
+	assert.False(t, c.Writer.Written(), "不得提前提交 HTTP 200")
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+}
+
+func TestStreamScannerHandler_RequireTerminal_RoleAndUsageWithoutFinishReasonIsEmptyStream(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	usageFrame := `{"id":"c1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":0,"total_tokens":12}}`
+	body := "data: " + roleFrame + "\n" + "data: " + usageFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	var emptyErr *loadbalancer.EmptyStreamError
+	require.ErrorAs(t, err, &emptyErr)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, got, "仅含 role 与 usage、缺少 finish_reason 的 [DONE] 流必须整体丢弃")
+	assert.False(t, c.Writer.Written())
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+}
+
+func TestStreamScannerHandler_RequireTerminal_EmptyFinishReasonStringIsNotTerminal(t *testing.T) {
+	t.Parallel()
+
+	frame := `{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":""}]}`
+	body := "data: " + frame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	var emptyErr *loadbalancer.EmptyStreamError
+	require.ErrorAs(t, err, &emptyErr)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, got, "空字符串 finish_reason 不构成终止事件")
+	assert.False(t, c.Writer.Written())
+}
+
+func TestStreamScannerHandler_RequireTerminal_ClaudeMessageStopStillFlushes(t *testing.T) {
+	t.Parallel()
+
+	startFrame := `{"type":"message_start","message":{"id":"m1","role":"assistant","content":[]}}`
+	deltaFrame := `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}`
+	stopFrame := `{"type":"message_stop"}`
+
+	for _, tc := range []struct {
+		name string
+		tail string
+	}{
+		{name: "done", tail: "data: [DONE]\n"},
+		{name: "eof", tail: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := "data: " + startFrame + "\n" + "data: " + deltaFrame + "\n" + "data: " + stopFrame + "\n" + tc.tail
+			c, resp, info := setupStreamTest(t, strings.NewReader(body))
+			info.StreamStatus = relaycommon.NewStreamStatus()
+			info.StreamStatus.RequireTerminal()
+
+			var mu sync.Mutex
+			var got []string
+			err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+				if typedFrameName(data) == "message_stop" {
+					info.StreamStatus.MarkCompleted()
+				}
+				mu.Lock()
+				got = append(got, data)
+				mu.Unlock()
+			})
+
+			require.NoError(t, err)
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, []string{startFrame, deltaFrame, stopFrame}, got)
+		})
+	}
+}
+
+func TestStreamScannerHandler_RequireTerminal_FinishReasonStillFlushes(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	stopFrame := `{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+	body := "data: " + roleFrame + "\n" + "data: " + stopFrame + "\n" + "data: [DONE]\n"
+
+	c, resp, info := setupStreamTest(t, strings.NewReader(body))
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+
+	var mu sync.Mutex
+	var got []string
+	err := StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+		mu.Lock()
+		got = append(got, data)
+		mu.Unlock()
+	})
+
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{roleFrame, stopFrame}, got)
+	assert.Equal(t, len(stopFrame), info.ReceivedVisibleContentBytes)
+}
+
+func TestStreamScannerHandler_HoldTimerStartsOnFirstHeldFrame(t *testing.T) {
+	t.Parallel()
+
+	usageFrame := `{"id":"","object":"chat.completion.chunk","created":0,"model":"glm-5.3-flash","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":0,"total_tokens":50}}`
+	pr, pw := io.Pipe()
+	c, resp, info := setupStreamTest(t, pr)
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+
+	var mu sync.Mutex
+	var got []string
+	done := make(chan error, 1)
+	go func() {
+		done <- StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+			mu.Lock()
+			got = append(got, data)
+			mu.Unlock()
+		})
+	}()
+
+	// 首帧恰好逼近 holdPrefixTimeout 才到，随后 200ms 才发 [DONE]（跨过 t=0+holdPrefixTimeout）。
+	// 定时器若懒启动于首个结构帧入池时刻，则仍处于扣留窗内，不会被 t=0 的边界抢跑放行。
+	time.Sleep(holdPrefixTimeout - 150*time.Millisecond)
+	_, err := pw.Write([]byte("data: " + usageFrame + "\n"))
+	require.NoError(t, err)
+	time.Sleep(250 * time.Millisecond)
+	_, err = pw.Write([]byte("data: [DONE]\n"))
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+
+	select {
+	case err := <-done:
+		var emptyErr *loadbalancer.EmptyStreamError
+		require.ErrorAs(t, err, &emptyErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream to finish")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, got, "懒启动定时器不得因请求启动已接近 2s 而抢跑放行空流帧")
+	assert.False(t, c.Writer.Written())
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+}
+
+func TestStreamScannerHandler_RequireTerminal_ExpiredPrefixWithoutTerminalIsEmptyStream(t *testing.T) {
+	t.Parallel()
+
+	roleFrame := `{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`
+	usageFrame := `{"id":"c1","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":0,"total_tokens":50}}`
+	pr, pw := io.Pipe()
+	c, resp, info := setupStreamTest(t, pr)
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+
+	var mu sync.Mutex
+	var got []string
+	done := make(chan error, 1)
+	go func() {
+		done <- StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+			mu.Lock()
+			got = append(got, data)
+			mu.Unlock()
+		})
+	}()
+
+	_, err := pw.Write([]byte("data: " + roleFrame + "\n"))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == 1
+	}, holdPrefixTimeout+3*time.Second, 20*time.Millisecond,
+		"超过 holdPrefixTimeout 后结构前缀应放行")
+
+	_, err = pw.Write([]byte("data: " + usageFrame + "\n" + "data: [DONE]\n"))
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+
+	select {
+	case err := <-done:
+		var emptyErr *loadbalancer.EmptyStreamError
+		require.ErrorAs(t, err, &emptyErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream to finish")
+	}
+
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+}

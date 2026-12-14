@@ -326,3 +326,45 @@ func TestOaiStreamHandler_MidStreamErrorWithDoneSkipsFakeDoneFrame(t *testing.T)
 	require.NotNil(t, info.StreamStatus)
 	assert.True(t, info.StreamStatus.IsUpstreamStreamFault())
 }
+
+// 生产实证（2026-12-14 #537 glm-5.3-flash）：上游返回 HTTP 200 SSE，仅发一帧
+// choices=[] + usage(completion_tokens=0) + data:[DONE]。通过 OaiStreamHandler
+// 端到端验证：必须返回 EmptyStreamError、不提交响应（c.Writer.Written()==false）、
+// 不产出 usage，并由 DecideRelayRetry 触发 empty_stream 换渠道重试。
+func TestOaiStreamHandler_UsageOnlyEmptyChoicesTriggersSafeFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+
+	info := &relaycommon.RelayInfo{
+		IsStream:        true,
+		OriginModelName: "glm-5.3-flash",
+		RelayFormat:     types.RelayFormatOpenAI,
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 537, UpstreamModelName: "glm-5.3-flash"},
+	}
+	info.SetEstimatePromptTokens(135269)
+	common.SetContextKey(c, constant.ContextKeyRelayInfo, info)
+
+	body := "data: {\"id\":\"\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"glm-5.3-flash\",\"system_fingerprint\":\"\",\"choices\":[],\"usage\":{\"prompt_tokens\":135269,\"completion_tokens\":0,\"total_tokens\":135269,\"prompt_tokens_details\":{\"cached_tokens\":0,\"text_tokens\":0,\"audio_tokens\":0,\"image_tokens\":0},\"completion_tokens_details\":{\"text_tokens\":0,\"audio_tokens\":0,\"image_tokens\":0,\"reasoning_tokens\":0},\"input_tokens\":0,\"output_tokens\":0,\"input_tokens_details\":null,\"claude_cache_creation_5_m_tokens\":0,\"claude_cache_creation_1_h_tokens\":0}}\n\ndata: [DONE]\n\n"
+
+	usage, newAPIError := OaiStreamHandler(c, info, &http.Response{
+		Body: io.NopCloser(bytes.NewReader([]byte(body))),
+	})
+
+	require.NotNil(t, newAPIError)
+	assert.True(t, loadbalancer.IsEmptyStream(newAPIError), "expected EmptyStreamError, got: %v", newAPIError)
+	assert.Nil(t, usage, "伪 200 空流绝不能按全额 prompt 计费")
+	assert.False(t, c.Writer.Written(), "c.Writer.Written() must remain false for transparent failover")
+	assert.Zero(t, w.Body.Len())
+	assert.Zero(t, info.ReceivedVisibleContentBytes)
+
+	decision := service.DecideRelayRetry(c, newAPIError, 3)
+	assert.Equal(t, "retry", decision.Action)
+	assert.Equal(t, "empty_stream", decision.Reason)
+}
