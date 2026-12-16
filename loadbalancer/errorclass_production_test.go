@@ -781,3 +781,70 @@ func TestProductionFixes_20261213_Round3(t *testing.T) {
 		}
 	})
 }
+
+func TestProductionFixes_20261216_GatewayHardening(t *testing.T) {
+	t.Run("#86 upstream response_format capability mismatch classifies cleanly without paramstrip or BreakerRelay", func(t *testing.T) {
+		positives := []*types.NewAPIError{
+			types.WithOpenAIError(types.OpenAIError{
+				Code:    "bad_request",
+				Type:    "new_api_error",
+				Message: "站点用户 API 目前仅支持 response_format=url",
+			}, http.StatusBadRequest),
+			newTextError("This endpoint only supports response_format=url", http.StatusUnprocessableEntity),
+			newTextError("response_format must be url for this channel", http.StatusBadRequest),
+			newTextError("b64_json is not supported on this channel", http.StatusBadRequest),
+			newTextError("当前渠道不支持 response_format=b64_json", http.StatusBadRequest),
+			// 上游包成 upstream error 时也不得被 IsUpstreamRelayError 抢占成渠道故障
+			newTextError("upstream error: 站点用户 API 目前仅支持 response_format=url", http.StatusBadRequest),
+		}
+		for _, err := range positives {
+			assert.True(t, IsUpstreamUnsupportedResponseFormatError(err), "expected positive match for %q", err.Error())
+			p, ok := IsParamNotSupportedError(err)
+			assert.False(t, ok, "must not learn param strip for %q, got %q", err.Error(), p)
+			assert.False(t, IsUpstreamRelayError(err), "must not trip BreakerRelay for %q", err.Error())
+		}
+
+		negatives := []*types.NewAPIError{
+			newTextError("response_format must be url or b64_json", http.StatusBadRequest),
+			newTextError("Invalid response_format: allowed values are b64_json or url", http.StatusBadRequest),
+			newTextError("站点用户 API 目前仅支持 response_format=url", http.StatusUnauthorized),
+			newTextError("站点用户 API 目前仅支持 response_format=url", http.StatusForbidden),
+			newTextError("站点用户 API 目前仅支持 response_format=url", http.StatusInternalServerError),
+			newTextError("重试渠道均失败（共 2 次尝试）: 站点用户 API 目前仅支持 response_format=url", http.StatusBadRequest),
+		}
+		for _, err := range negatives {
+			assert.False(t, IsUpstreamUnsupportedResponseFormatError(err), "expected negative match for %q", err.Error())
+		}
+	})
+
+	t.Run("#343 upstream wrapped 5xx transport errors classify as TransportError + UpstreamRelayError", func(t *testing.T) {
+		positives := []*types.NewAPIError{
+			types.WithOpenAIError(types.OpenAIError{
+				Code:    "internal_server_error",
+				Type:    "api_error",
+				Message: `Post "https://cli-chat-proxy.grok.com/v1/responses": EOF`,
+			}, http.StatusInternalServerError),
+			newTextError(`Post "https://upstream.example.com/v1/chat": dial tcp 10.0.0.1:443: i/o timeout`, http.StatusBadGateway),
+			newTextError("read tcp 127.0.0.1:1234->10.0.0.2:443: connection reset by peer", http.StatusInternalServerError),
+			types.NewError(errors.New("upstream error: do request failed"), types.ErrorCodeDoRequestFailed),
+		}
+		for _, err := range positives {
+			assert.True(t, IsUpstreamTransportError(err), "expected IsUpstreamTransportError for %q", err.Error())
+			assert.True(t, IsUpstreamRelayError(err), "expected IsUpstreamRelayError for %q", err.Error())
+		}
+
+		// Negative guards
+		negatives := []*types.NewAPIError{
+			// 4xx 请求正文提及 EOF 不得命中
+			newTextError(`invalid json near "Post \"https://example.com\": EOF"`, http.StatusBadRequest),
+			// 普通 500 internal server error 不得命中（保持原有状态码测试契约）
+			newTextError("internal server error", http.StatusInternalServerError),
+			// 前置代理拨号失败必须继续走 ProxyDial 豁免，不得被 TransportError/RelayError 接管
+			types.NewError(&ProxyDialError{ChannelID: 12, ProxyHost: "127.0.0.1:9101"}, types.ErrorCodeDoRequestFailed),
+		}
+		for _, err := range negatives {
+			assert.False(t, IsUpstreamTransportError(err), "expected negative IsUpstreamTransportError for %q", err.Error())
+			assert.False(t, IsUpstreamRelayError(err), "expected negative IsUpstreamRelayError for %q", err.Error())
+		}
+	})
+}

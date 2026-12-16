@@ -1058,4 +1058,63 @@ func TestContextualReasoningHydrationOpaque400(t *testing.T) {
 			assert.Equal(t, BreakerRelay, dModel.BreakerEffect)
 		}
 	})
+
+	t.Run("#86 upstream unsupported response_format retries with BreakerNone and non-hard failure", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		common.SetContextKey(c, constant.ContextKeyResponsesHadReasoning, true)
+
+		err86 := types.NewErrorWithStatusCode(
+			errors.New("站点用户 API 目前仅支持 response_format=url"),
+			types.ErrorCodeBadResponseBody,
+			http.StatusBadRequest,
+		)
+		assert.False(t, IsContextualReasoningHydration(c, err86))
+		decision := EvaluateRelayFailure(c, err86, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_response_format_unsupported", Source: "loadbalancer"}, decision.PolicyDecision)
+		assert.Equal(t, BreakerNone, decision.BreakerEffect)
+		assert.False(t, decision.IsPreStreamNonTTFT)
+		assert.Empty(t, decision.LearnedParam)
+
+		// 带 skip_retry 的本地校验错仍停止重试
+		localSkip := types.NewErrorWithStatusCode(
+			errors.New("站点用户 API 目前仅支持 response_format=url"),
+			types.ErrorCodeInvalidRequest,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
+		dSkip := DecideRelayRetry(c, localSkip, 2)
+		assert.Equal(t, "stop", dSkip.Action)
+		assert.Equal(t, "non_retryable_error", dSkip.Reason)
+
+		// 非法客户端枚举值不得重试
+		clientBadEnum := types.NewErrorWithStatusCode(
+			errors.New("response_format must be url or b64_json"),
+			types.ErrorCodeBadResponseBody,
+			http.StatusBadRequest,
+		)
+		dBadEnum := DecideRelayRetry(c, clientBadEnum, 2)
+		assert.Equal(t, "stop", dBadEnum.Action)
+		assert.Equal(t, "system_retry_exclusion", dBadEnum.Reason)
+
+		clientBadEnumRaw := types.WithOpenAIError(types.OpenAIError{
+			Code:    "bad_request",
+			Type:    "invalid_request_error",
+			Message: "response_format must be url or b64_json",
+		}, http.StatusBadRequest)
+		dBadEnumRaw := DecideRelayRetry(c, clientBadEnumRaw, 2)
+		assert.Equal(t, "stop", dBadEnumRaw.Action)
+		assert.Equal(t, "status_not_retryable", dBadEnumRaw.Reason)
+	})
+
+	t.Run("#343 upstream wrapped 500 EOF routes to upstream_relay_error + BreakerRelay", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		err343 := types.WithOpenAIError(types.OpenAIError{
+			Code:    "internal_server_error",
+			Type:    "api_error",
+			Message: `Post "https://cli-chat-proxy.grok.com/v1/responses": EOF`,
+		}, http.StatusInternalServerError)
+		decision := EvaluateRelayFailure(c, err343, 2)
+		assert.Equal(t, PolicyDecision{Action: "retry", Reason: "upstream_relay_error", Source: "loadbalancer"}, decision.PolicyDecision)
+		assert.Equal(t, BreakerRelay, decision.BreakerEffect)
+	})
 }

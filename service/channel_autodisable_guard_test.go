@@ -9,6 +9,7 @@ import (
 
 	"github.com/dengyie/apihub/loadbalancer"
 	"github.com/dengyie/apihub/relaykit/types"
+	"github.com/dengyie/apihub/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -378,6 +379,14 @@ func TestProductionFixes_20261213_AutoDisableGuards(t *testing.T) {
 			name: "self-healing periodic reset quota never triggers auto-disable even on 402",
 			err:  types.NewErrorWithStatusCode(errString("Daily usage limit exceeded. It resets at 2026-12-13 16:00 UTC"), types.ErrorCodeBadResponseBody, http.StatusPaymentRequired),
 		},
+		{
+			name: "#86 unsupported response_format capability mismatch never triggers auto-disable",
+			err:  types.NewErrorWithStatusCode(errString("站点用户 API 目前仅支持 response_format=url"), types.ErrorCodeBadResponseBody, http.StatusBadRequest),
+		},
+		{
+			name: "#343 upstream wrapped 500 EOF transport error never triggers auto-disable",
+			err:  types.WithOpenAIError(types.OpenAIError{Code: "internal_server_error", Type: "api_error", Message: `Post "https://cli-chat-proxy.grok.com/v1/responses": EOF`}, http.StatusInternalServerError),
+		},
 	}
 	for _, tc := range neverDisableCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -387,6 +396,24 @@ func TestProductionFixes_20261213_AutoDisableGuards(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("#343 upstream transport 500 still excluded even when 500-599 auto-disable is enabled", func(t *testing.T) {
+		origCodes := operation_setting.AutomaticDisableStatusCodesToString()
+		require.NoError(t, operation_setting.AutomaticDisableStatusCodesFromString("401,500-599"))
+		t.Cleanup(func() {
+			require.NoError(t, operation_setting.AutomaticDisableStatusCodesFromString(origCodes))
+		})
+
+		transport500 := types.WithOpenAIError(types.OpenAIError{
+			Code:    "internal_server_error",
+			Type:    "api_error",
+			Message: `Post "https://cli-chat-proxy.grok.com/v1/responses": EOF`,
+		}, http.StatusInternalServerError)
+		assert.False(t, classifyAutoDisable(channelID, transport500).Disable)
+
+		plain500 := types.NewErrorWithStatusCode(errString("internal server error"), types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+		assert.True(t, classifyAutoDisable(channelID, plain500).Disable)
+	})
 
 	t.Run("#525 402 insufficient credit triggers keyword auto-disable", func(t *testing.T) {
 		err := types.NewErrorWithStatusCode(errString("insufficient credit"), types.ErrorCodeBadResponseBody, http.StatusPaymentRequired)

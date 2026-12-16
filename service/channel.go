@@ -219,6 +219,11 @@ func classifyAutoDisable(channelId int, err *types.NewAPIError) autoDisableVerdi
 	if _, ok := loadbalancer.IsProxyDialError(err); ok {
 		return autoDisableVerdict{}
 	}
+	// 上游瞬时传输层故障（如上游中继回传 `Post "...": EOF` / `connection reset by peer`）：
+	// 走换渠道重试与可自愈熔断即可，绝不触发不可逆永久自动禁用。
+	if loadbalancer.IsUpstreamTransportError(err) {
+		return autoDisableVerdict{}
+	}
 	// 「选不出渠道」是路由池状态，不是「这条凭据没有这个模型」。显式排除，
 	// 不依赖下面 IsUpstreamModelUnavailableError 的白名单恰好漏掉它 —— 那一层
 	// 是子串匹配，日后谁往表里补一条同措辞，就会把一条 85% 可用的渠道整条
@@ -244,8 +249,9 @@ func classifyAutoDisable(channelId int, err *types.NewAPIError) autoDisableVerdi
 	if _, isParamErr := loadbalancer.IsParamNotSupportedError(err); isParamErr {
 		return autoDisableVerdict{}
 	}
-	// 上游未点名具体字段或请求体反序列化不兼容（#515/#516/#78）：触发换渠道重试与模型级熔断即可，绝不永久摘除。
-	if loadbalancer.IsUpstreamOpaqueUnsupportedFieldError(err) || loadbalancer.IsUpstreamDeserializationError(err) {
+	// 上游未点名具体字段、请求体反序列化不兼容或单渠道不支持指定 response_format（#515/#516/#78/#86）：
+	// 触发换渠道重试即可（对应渠道仍可服务其他格式/请求），绝不永久摘除。
+	if loadbalancer.IsUpstreamOpaqueUnsupportedFieldError(err) || loadbalancer.IsUpstreamDeserializationError(err) || loadbalancer.IsUpstreamUnsupportedResponseFormatError(err) {
 		return autoDisableVerdict{}
 	}
 	// 单渠道自定义会话轮数上限、上下文窗口上限或未明说上限的 max_tokens 超限：

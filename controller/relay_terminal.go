@@ -55,6 +55,8 @@ const (
 		"这不是你的 API 凭据问题，请稍后重试；若持续出现请联系管理员检查上游渠道。"
 	upstreamChannelRoutingExhaustedMessage = "上游渠道当前暂无可用下游实例，网关已自动尝试其它渠道，但当前分组下暂时没有能服务该模型的可用渠道。" +
 		"这不是你的账户额度或凭据问题，请稍后重试。"
+	upstreamChannelTransportMessage = "上游渠道网络连接异常（连接中断或超时），网关已自动尝试其它渠道，但当前暂时无法完成请求。" +
+		"这不是你的请求或凭据问题，请稍后重试。"
 )
 
 // sanitizeChannelScopedTerminalError 在回给客户端的最后一跳，把「渠道账号级」
@@ -91,6 +93,12 @@ func sanitizeChannelScopedTerminalError(c *gin.Context, newAPIError *types.NewAP
 		message = upstreamChannelRoutingExhaustedMessage
 	case loadbalancer.IsUpstreamPermissionError(newAPIError) || newAPIError.StatusCode == http.StatusUnauthorized:
 		message = upstreamChannelAccountMessage
+	case loadbalancer.IsUpstreamTransportError(newAPIError):
+		return types.NewErrorWithStatusCode(
+			errors.New(upstreamChannelTransportMessage),
+			types.ErrorCodeDoRequestFailed,
+			relayGatewayFaultStatus,
+		)
 	default:
 		return newAPIError
 	}

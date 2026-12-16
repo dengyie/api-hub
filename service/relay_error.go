@@ -70,6 +70,9 @@ func ClassifyBreakerEffect(err *types.NewAPIError) (BreakerEffectType, time.Time
 	if _, ok := loadbalancer.IsParamNotSupportedError(err); ok {
 		return BreakerNone, time.Time{}
 	}
+	if loadbalancer.IsUpstreamUnsupportedResponseFormatError(err) {
+		return BreakerNone, time.Time{}
+	}
 	// Responses API 不被支持：模型在、协议不在。按 (渠道, 模型) 冷却即可，
 	// 既不能当「模型不存在」走不可逆自动禁用，也不能因为落在 400 就完全不管
 	// —— 不管的话高优先级渠道会吞掉每一个 Responses 请求。
@@ -172,6 +175,7 @@ func IsContextualReasoningHydration(c *gin.Context, err *types.NewAPIError) bool
 		loadbalancer.IsUpstreamContextWindowExceededError(err) ||
 		loadbalancer.IsUpstreamDeserializationError(err) ||
 		loadbalancer.IsUpstreamOpaqueUnsupportedFieldError(err) ||
+		loadbalancer.IsUpstreamUnsupportedResponseFormatError(err) ||
 		loadbalancer.IsUpstreamRateLimitError(err) ||
 		strings.Contains(msg, "model is not supported") ||
 		strings.Contains(msg, "model not supported") ||
@@ -228,6 +232,7 @@ func EvaluateRelayFailure(c *gin.Context, err *types.NewAPIError, retryTimes int
 		!loadbalancer.IsCurfewError(err) &&
 		!loadbalancer.IsUpstreamSessionTurnLimitError(err) &&
 		!loadbalancer.IsUpstreamContextWindowExceededError(err) &&
+		!loadbalancer.IsUpstreamUnsupportedResponseFormatError(err) &&
 		!loadbalancer.IsTTFTTimeout(err) &&
 		!isProxyDialErr(err) &&
 		!loadbalancer.IsEmptyStream(err) &&
@@ -443,6 +448,9 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	}
 	if loadbalancer.IsUpstreamOpaqueUnsupportedFieldError(err) {
 		return PolicyDecision{Action: "retry", Reason: "upstream_unsupported_field_opaque", Source: "loadbalancer"}
+	}
+	if loadbalancer.IsUpstreamUnsupportedResponseFormatError(err) {
+		return PolicyDecision{Action: "retry", Reason: "upstream_response_format_unsupported", Source: "loadbalancer"}
 	}
 	if loadbalancer.IsResponsesAPINotSupportedError(err) {
 		return PolicyDecision{Action: "retry", Reason: "responses_api_not_supported", Source: "loadbalancer"}

@@ -545,6 +545,9 @@ func IsParamNotSupportedError(err *types.NewAPIError) (string, bool) {
 	if IsResponsesAPINotSupportedError(err) {
 		return "", false
 	}
+	if IsUpstreamUnsupportedResponseFormatError(err) {
+		return "", false
+	}
 	msg := err.Error()
 	msgLower := strings.ToLower(msg)
 	if isUpstreamRetrySummaryWrapper(msgLower) {

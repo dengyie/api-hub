@@ -850,3 +850,42 @@ func TestChannelScoped402NoCreditsSanitizedTo503(t *testing.T) {
 	assert.Contains(t, body, "上游渠道账号额度不足")
 	assert.NotContains(t, body, "don't have any credits")
 }
+
+func TestChannelScopedUpstreamTransportErrorSanitizedTo503(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, tc := range []struct {
+		name        string
+		relayFormat types.RelayFormat
+		path        string
+		wantType    string
+	}{
+		{name: "openai responses", relayFormat: types.RelayFormatOpenAIResponses, path: "/v1/responses", wantType: `"upstream_error"`},
+		{name: "claude messages", relayFormat: types.RelayFormatClaude, path: "/v1/messages", wantType: `"api_error"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, nil)
+			c.Set("use_channel", []string{"343"})
+
+			err343 := types.WithOpenAIError(types.OpenAIError{
+				Code:    "internal_server_error",
+				Type:    "api_error",
+				Message: `Post "https://cli-chat-proxy.grok.com/v1/responses": EOF`,
+			}, http.StatusInternalServerError)
+
+			sanitized := sanitizeChannelScopedTerminalError(c, err343)
+			applyRelayTerminalStatusShield(c, sanitized)
+			writeRelayTerminalError(c, nil, tc.relayFormat, sanitized)
+
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+			body := w.Body.String()
+			assert.Contains(t, body, "上游渠道网络连接异常")
+			assert.Contains(t, body, tc.wantType)
+			assert.NotContains(t, body, "cli-chat-proxy.grok.com")
+			assert.NotContains(t, body, "internal_server_error")
+			assert.NotContains(t, body, ": EOF")
+		})
+	}
+}

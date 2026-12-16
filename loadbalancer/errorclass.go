@@ -442,6 +442,71 @@ func IsUpstreamDeserializationError(err *types.NewAPIError) bool {
 		strings.Contains(msg, "invalid json data: failed to deserialize")
 }
 
+var (
+	reRespFormatOnlyCN  = regexp.MustCompile("(?:仅支持|只支持|仅限|必须为|必须是)\\s*response_format\\s*(?:[=：:]\\s*)?['\"`]?(?:url|b64_json)['\"`]?|response_format\\s*(?:仅支持|只支持|仅限|必须为|必须是)\\s*['\"`]?(?:url|b64_json)['\"`]?")
+	reRespFormatUnsupCN = regexp.MustCompile("不支持\\s*(?:response_format\\s*[=：:]?\\s*)?['\"`]?(?:b64_json|url)['\"`]?(?:\\s|$|[.,;，。；)）])")
+	reRespFormatOnlyEN  = regexp.MustCompile("\\bonly\\s+supports?\\s+response_format\\s*(?:[=:]\\s*)?['\"`]?(?:url|b64_json)['\"`]?|\\bresponse_format\\s+(?:only\\s+supports?|must\\s+be)\\s+['\"`]?(?:url|b64_json)['\"`]?(?:\\s*$|\\s*[.,;)\\]]|\\s+(?:for|on|in|when|currently|right))")
+	reRespFormatUnsupEN = regexp.MustCompile("(?:response_format\\s*[=:]?\\s*['\"`]?b64_json['\"`]?|['\"`]?b64_json['\"`]?)\\s+(?:is\\s+)?(?:not\\s+supported|unsupported)|\\bdoes\\s+not\\s+support\\s+(?:response_format\\s*[=:]?\\s*)?['\"`]?b64_json['\"`]?")
+
+	reUpstreamHTTPTransportErr = regexp.MustCompile(`\b(?:post|get|put|delete|patch|head|options)\s+"https?://[^"]+":\s*(?:eof\b|unexpected eof\b|dial\b|read\b|write\b|tls:|http2:|remote error:|context deadline exceeded|net/http:|wsarecv|.*(?:connection reset|connection refused|broken pipe|i/o timeout|timeout|no such host|closed idle connection|handshake timeout))`)
+)
+
+// IsUpstreamTransportError 识别「上游自身回传原始 Go/HTTP 传输层断连/超时故障」的 5xx 错误
+// （如 #343 在 /v1/responses 上返回的 `HTTP 500 internal_server_error`: `Post "https://.../v1/responses": EOF`），
+// 以及本网关自身的 ErrorCodeDoRequestFailed。
+// 这类错误属于上游出站链路瞬时故障而非客户端请求问题：应纳入 IsUpstreamRelayError
+// 触发换渠道/熔断（BreakerRelay），并在终态对客户端脱敏且屏蔽为网关侧 503，
+// 同时明确排除在不可逆自动禁用（classifyAutoDisable）之外。
+func IsUpstreamTransportError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := IsProxyDialError(err); ok {
+		return false
+	}
+	if err.StatusCode < http.StatusInternalServerError && err.GetErrorCode() != types.ErrorCodeDoRequestFailed {
+		return false
+	}
+	if err.GetErrorCode() == types.ErrorCodeDoRequestFailed {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return reUpstreamHTTPTransportErr.MatchString(msg) ||
+		strings.Contains(msg, "dial tcp ") ||
+		strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "tls: handshake timeout") ||
+		strings.Contains(msg, "server closed idle connection")
+}
+
+// IsUpstreamUnsupportedResponseFormatError 识别「上游单渠道不支持客户端请求的生图
+// response_format（如仅支持 url、不支持 b64_json）」的 400/422 错误。
+// 生产实证（2026-12-15/16，渠道 #86 cpa-mlgb7-image）：`HTTP 400 bad_request`:
+// "站点用户 API 目前仅支持 response_format=url"。此类报错并非渠道损坏，也非
+// 客户端传了非法枚举值（如 `"url or b64_json"`），而是单渠道能力限制：
+// 应换其他渠道重试（BreakerNone，绝不自动禁用，亦不得被 paramstrip 裁掉）。
+func IsUpstreamUnsupportedResponseFormatError(err *types.NewAPIError) bool {
+	if err == nil || (err.StatusCode != http.StatusBadRequest && err.StatusCode != http.StatusUnprocessableEntity) {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	if msg == "" || isUpstreamRetrySummaryWrapper(msg) {
+		return false
+	}
+	// 客户端传了非法值触发「url 或 b64_json 二选一」参数提示时，换渠道同样无效，严禁重试。
+	if strings.Contains(msg, "url or b64_json") ||
+		strings.Contains(msg, "b64_json or url") ||
+		strings.Contains(msg, "url, b64_json") ||
+		strings.Contains(msg, "b64_json, url") ||
+		strings.Contains(msg, "url/b64_json") ||
+		strings.Contains(msg, "b64_json/url") {
+		return false
+	}
+	return reRespFormatOnlyCN.MatchString(msg) ||
+		reRespFormatUnsupCN.MatchString(msg) ||
+		reRespFormatOnlyEN.MatchString(msg) ||
+		reRespFormatUnsupEN.MatchString(msg)
+}
+
 // IsUpstreamOpaqueUnsupportedFieldError 识别「上游拒收某个字段但未点名字段名」的 400。
 // 生产实证（2026-12-09～13，#515 adaption / #516 adaption-muse）：稳定返回 HTTP 400 +
 // code=invalid_request + "The request contains an unsupported or invalid field"，
@@ -728,6 +793,9 @@ func IsUpstreamRelayError(err *types.NewAPIError) bool {
 	if IsUpstreamContextWindowExceededError(err) {
 		return false
 	}
+	if IsUpstreamUnsupportedResponseFormatError(err) {
+		return false
+	}
 	if IsRoutingExhaustedError(err) {
 		return true
 	}
@@ -735,6 +803,9 @@ func IsUpstreamRelayError(err *types.NewAPIError) bool {
 		return true
 	}
 	if IsUpstreamPermissionError(err) {
+		return true
+	}
+	if IsUpstreamTransportError(err) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
